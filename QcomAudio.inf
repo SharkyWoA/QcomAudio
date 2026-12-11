@@ -3,7 +3,7 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %MfgName%
-DriverVer   = 12/11/2026,2.3.9.0
+DriverVer   = 12/12/2026,2.3.10.0
 CatalogFile = QcomAudio.cat
 PnpLockdown = 1
 

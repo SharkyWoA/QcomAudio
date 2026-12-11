@@ -48,6 +48,7 @@
 /* QSH / SEE message IDs */
 #define QSH_SUID_LOOKUP_LOW         0xABABABABABABABABULL
 #define QSH_SUID_LOOKUP_HIGH        0xABABABABABABABABULL
+#define QSH_MSGID_CLIENT_DISABLE_REQ 10U
 #define QSH_MSGID_SUID_REQ          512U
 #define QSH_MSGID_SUID_EVENT        768U
 #define QSH_MSGID_STD_SENSOR_CFG    513U
@@ -146,10 +147,11 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     /* field 2: fixed32 msg_id (NOTE: wire type I32 per sns_client.proto!) */
     qshpb_put_fixed32(&w, 2U, msg_id);
 
-    /* field 3: suspend_config (client_proc_type=0 APSS, delivery_type=0 WAKEUP) */
+    /* field 3: suspend_config (client_proc_type=0 APSS, delivery_type=1 NO_WAKEUP)
+     * Use NO_WAKEUP so ADSP QSH sensors never fire waking IPCC interrupts while APSS sleeps. */
     qshpb_submsg_begin(&w, 3U, &m3);
     qshpb_put_uint64(&w, 1U, 0U);
-    qshpb_put_uint64(&w, 2U, 0U);
+    qshpb_put_uint64(&w, 2U, 1U);
     qshpb_submsg_end(&w, m3);
 
     /* field 4: sns_std_request request { bytes payload = 2; } */
@@ -190,6 +192,11 @@ static inline size_t qsh_pb_encode_std_sensor_cfg(uint8_t *out, size_t cap,
     qshpb_put_fixed32(&iw, 1U, qshpb_f32_to_bits(sample_rate_hz));
     if (iw.err != QSHPB_OK) return 0U;
     return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_STD_SENSOR_CFG, inner, iw.pos);
+}
+
+/* Encode SNS_CLIENT_MSGID_SNS_CLIENT_DISABLE_REQ (10) to pause sensor streaming during screen-off/S0ix */
+static inline size_t qsh_pb_encode_client_disable(uint8_t *out, size_t cap, QSH_SUID sensor_suid) {
+    return qsh_pb_encode_client_req(out, cap, sensor_suid, QSH_MSGID_CLIENT_DISABLE_REQ, NULL, 0U);
 }
 
 static inline int qsh_suid_eq(QSH_SUID a, QSH_SUID b) {

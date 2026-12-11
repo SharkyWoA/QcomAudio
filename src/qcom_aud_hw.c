@@ -678,6 +678,11 @@ static const GUID kQcomAudGuidConsoleDisplayState = {
     0x6fe69556U, 0x704aU, 0x47a0U,
     { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
 };
+/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
+static const GUID kQcomAudGuidLowPowerEpoch = {
+    0x81cd32e0U, 0x7833U, 0x44f3U,
+    { 0x87, 0x37, 0x70, 0x81, 0xf3, 0x8d, 0x1f, 0x70 }
+};
 
 typedef struct _GLINK_CTX {
     PKMUTEX           lock;
@@ -1014,7 +1019,10 @@ struct _QCOM_AUD_HW {
     volatile LONG       BattmgrTerminate;
     volatile LONG       BattResyncReq;
     volatile LONG       DisplayOff;
+    volatile LONG       LowPowerEpoch;
     PVOID               DispPowerReg;
+    PVOID               LpePowerReg;
+    uint8_t             QshPaused;
     PCALLBACK_OBJECT    BattmgrPubCb;
     PCALLBACK_OBJECT    BattmgrReqCb;
     PVOID               BattmgrReqReg;
@@ -5521,10 +5529,20 @@ static NTSTATUS QcomAudDispPowerCb(LPCGUID SettingGuid, PVOID Value, ULONG Value
         if (off != 0 && (Hw->DpGraphOpen || InterlockedCompareExchange(&Hw->DpPumpRunning, 0, 0) != 0)) {
             InterlockedExchange(&Hw->DpTeardownPending, 1L);
             KeSetEvent(&Hw->DpPumpTickEvent, IO_NO_INCREMENT, FALSE);
-            KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
-        } else if (off == 0) {
-            KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
         }
+        /* Always wake Battmgr thread on display state change to pause/resume QSH sensors promptly */
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcomAudLpePowerCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    UNREFERENCED_PARAMETER(SettingGuid);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
+    if (!Hw || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    LONG lpe = (*(const ULONG *)Value != 0U) ? 1 : 0;
+    if (InterlockedExchange(&Hw->LowPowerEpoch, lpe) != lpe) {
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
     }
     return STATUS_SUCCESS;
 }
@@ -5877,11 +5895,44 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
 
         if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
 
+        /* 5b. Pause/resume QSH 10 Hz accel + ALS on screen-off / Modern Standby so ADSP
+         *     stops firing 10 Hz IPCC wakeups during standby. */
+        {
+            uint8_t wantQshPause = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0 ||
+                                    InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) != 0) ? 1U : 0U;
+            if (wantQshPause && !Hw->QshPaused && (Hw->AccEnabled || Hw->AlsEnabled)) {
+                uint8_t cfg[96];
+                if (Hw->AccEnabled && Hw->AccSuidValid) {
+                    size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AccSuid);
+                    if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                    Hw->AccEnabled = 0U;
+                }
+                if (Hw->AlsEnabled && Hw->AlsSuidValid) {
+                    size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AlsSuid);
+                    if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                    Hw->AlsEnabled = 0U;
+                }
+                Hw->QshPaused = 1U;
+            } else if (!wantQshPause && Hw->QshPaused) {
+                uint8_t cfg[96];
+                if (Hw->AlsSuidValid && !Hw->AlsEnabled) {
+                    size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
+                    if (clen > 0U) { QaudAlsSendPb(Hw, cfg, (uint16_t)clen); Hw->AlsEnabled = 1U; }
+                }
+                if (Hw->AccSuidValid && !Hw->AccEnabled) {
+                    size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 10.0f);
+                    if (clen > 0U) { QaudAlsSendPb(Hw, cfg, (uint16_t)clen); Hw->AccEnabled = 1U; }
+                }
+                Hw->QshPaused = 0U;
+            }
+        }
+
         /* 6. Cap SMEM GLink poll sleep using verified IPCC hardware IRQ if active,
          *    else adaptive fallback (500ms screen-on / 2000ms screen-off). */
         int hasInflight = (cli.bm_inflight || cli.ucsi_inflight_op || cli.pan_inflight) ? 1 : 0;
         int smBusy      = (cli.ucsi_step != UCSI_STEP_READY || cli.auth_state != AUTH_ST_IDLE) ? 1 : 0;
-        int dispOffNow  = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
+        int dispOffNow  = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0 ||
+                           InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) != 0) ? 1 : 0;
         int ipccActive  = (Hw->IpccIrqObj != NULL &&
                            InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0) > 0) ? 1 : 0;
         uint32_t maxPollMs = bm_compute_idle_poll_cap_ms(hasInflight, smBusy, dispOffNow, ipccActive);
@@ -6356,6 +6407,8 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
 
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
+        (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidLowPowerEpoch,
+                                             QcomAudLpePowerCb, hw, &hw->LpePowerReg);
     }
 
     /* Launch background ADSP + PMIC_RTR_ADSP_APPS Battmgr + MiPPS worker thread (boots ADSP 3s post-PnP) */
@@ -6429,6 +6482,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     }
     UnmapIo(&Hw->IpccIrqVa, SZ_IPCC);
 
+    if (Hw->LpePowerReg) {
+        (void)PoUnregisterPowerSettingCallback(Hw->LpePowerReg);
+        Hw->LpePowerReg = NULL;
+    }
     if (Hw->DispPowerReg) {
         (void)PoUnregisterPowerSettingCallback(Hw->DispPowerReg);
         Hw->DispPowerReg = NULL;
