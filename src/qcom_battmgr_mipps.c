@@ -23,6 +23,9 @@
 #define BM_PAN_REQ_TIMEOUT_MS       1000ULL
 #define BM_NOTIF_DEBOUNCE_MS        50ULL
 #define BM_REFRESH_ACTIVE_MS        5000ULL
+#define BM_PEN_HALL_POLL_MS         500ULL
+#define BM_PEN_SETTLE_INTERVAL_MS   1000ULL
+#define BM_PEN_SETTLE_WINDOW_MS     3500ULL
 #define BM_REFRESH_SCREENOFF_MS     30000ULL
 #define BM_SLOW_REFRESH_MS          60000ULL
 #define BM_DIAG_THROTTLE_MS         30000ULL
@@ -1707,6 +1710,20 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
     cli->refresh_active = 0;
 
     if (cli->ops.pen_sample) cli->ops.pen_sample(cli->pen_valid, cli->pen_raw);
+    if ((cli->pen_valid & 0x18U) == 0x18U) {
+        uint32_t h3 = cli->pen_raw[3];
+        uint32_t h4 = cli->pen_raw[4];
+        if (cli->pen_last_hall_valid &&
+            (h3 != cli->pen_last_hall3 || h4 != cli->pen_last_hall4)) {
+            cli->pen_settle_until_ms = now_ms + BM_PEN_SETTLE_WINDOW_MS;
+            cli->pen_settle_next_ms  = now_ms + BM_PEN_SETTLE_INTERVAL_MS;
+        }
+        cli->pen_last_hall3      = h3;
+        cli->pen_last_hall4      = h4;
+        cli->pen_last_hall_valid = 1U;
+    }
+    cli->pen_hall_probe_step = 0U;
+    cli->next_pen_hall_ms    = now_ms + BM_PEN_HALL_POLL_MS;
 
     if (cli->refresh_got_any) {
         if ((cli->refresh_fg_mask == 0x0FU) &&
@@ -2612,6 +2629,25 @@ static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
         cli->refresh_idx++;
         break;
 
+    case BM_TASK_PEN_HALL:
+        if (!ok) {
+            cli->pen_hall_probe_step = 0U;
+            cli->next_pen_hall_ms    = now_ms + BM_PEN_HALL_POLL_MS;
+        } else if (cli->pen_hall_probe_step == 0U) {
+            cli->pen_hall_probe_h3   = val;
+            cli->pen_hall_probe_step = 1U;
+        } else {
+            uint32_t h3 = cli->pen_hall_probe_h3;
+            uint32_t h4 = val;
+            cli->pen_hall_probe_step = 0U;
+            cli->next_pen_hall_ms    = now_ms + BM_PEN_HALL_POLL_MS;
+            if (!cli->pen_last_hall_valid ||
+                h3 != cli->pen_last_hall3 || h4 != cli->pen_last_hall4) {
+                cli->refresh_requested = 1;
+            }
+        }
+        break;
+
     default:
         break;
     }
@@ -2897,11 +2933,28 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
     }
 
     /* Priority 5: Non-blocking telemetry refresh */
+    if (!display_off && cli->initial_snap_published) {
+        if (cli->pen_settle_until_ms != 0ULL) {
+            if (now_ms >= cli->pen_settle_until_ms) {
+                cli->pen_settle_until_ms = 0ULL;
+            } else if (now_ms >= cli->pen_settle_next_ms) {
+                cli->refresh_requested  = 1;
+                cli->pen_settle_next_ms = now_ms + BM_PEN_SETTLE_INTERVAL_MS;
+            } else {
+                wait_ms = bm_min_wait(wait_ms, now_ms, cli->pen_settle_next_ms);
+            }
+        }
+    } else {
+        cli->pen_hall_probe_step = 0U;
+        cli->pen_settle_until_ms = 0ULL;
+    }
+
     if (!cli->refresh_active) {
         if (cli->refresh_requested || now_ms >= cli->next_refresh_ms) {
             cli->refresh_requested = 0;
             cli->refresh_active    = 1;
             cli->refresh_idx       = 0U;
+            cli->pen_hall_probe_step = 0U;
             cli->pen_valid = 0;
             memset(cli->pen_raw, 0, sizeof(cli->pen_raw));
             cli->refresh_got_any   = 0;
@@ -2927,6 +2980,19 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
             return wait_ms;
         }
         return (wait_ms < 200U) ? wait_ms : 200U;
+    }
+
+    /* Priority 6: Lightweight 500ms screen-on pen Hall probe (0x58 hall3 + 0x59 hall4) */
+    if (!display_off && !cli->refresh_active && cli->initial_snap_published) {
+        if (cli->pen_hall_probe_step != 0U || now_ms >= cli->next_pen_hall_ms) {
+            uint32_t hallProp = (cli->pen_hall_probe_step == 0U) ? 0x58U : 0x59U;
+            if (bm_send_prop_req(cli, BM_TASK_PEN_HALL, BATTMGR_XM_PROPERTY_GET, hallProp, 0U, now_ms) == 0) {
+                wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+                return wait_ms;
+            }
+            return (wait_ms < 200U) ? wait_ms : 200U;
+        }
+        wait_ms = bm_min_wait(wait_ms, now_ms, cli->next_pen_hall_ms);
     }
 
     return wait_ms;

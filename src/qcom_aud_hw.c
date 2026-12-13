@@ -6165,7 +6165,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.6.0 starting (Power-Opt IPCC LPASS IRQ + Adaptive Pump + WinShengUsbEvent + PenTelemetry + Linux-1:1 CS35L43 + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC + QSH ALS+Accel + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.4.2.0 starting (Power-Opt IPCC LPASS IRQ + Adaptive Pump + WinShengUsbEvent + FastPenHall500ms + PenTelemetry + Linux-1:1 CS35L43 + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC + QSH ALS+Accel + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);

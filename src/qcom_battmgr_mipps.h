@@ -336,7 +336,8 @@ typedef enum _BM_REQ_OWNER_TASK {
     BM_TASK_SMART_CHG,
     BM_TASK_AUTH,
     BM_TASK_SDP_CDP_ICL,
-    BM_TASK_REFRESH
+    BM_TASK_REFRESH,
+    BM_TASK_PEN_HALL
 } BM_REQ_OWNER_TASK;
 
 typedef struct _BM_CLIENT {
@@ -377,6 +378,14 @@ typedef struct _BM_CLIENT {
     uint32_t  refresh_idx;
     uint32_t  pen_raw[7]; /* consecutive XM properties 0x55..0x5b */
     uint32_t  pen_valid;
+    uint32_t  pen_last_hall3;
+    uint32_t  pen_last_hall4;
+    uint8_t   pen_last_hall_valid;
+    uint8_t   pen_hall_probe_step; /* 0 = read 0x58 (hall3), 1 = read 0x59 (hall4) */
+    uint32_t  pen_hall_probe_h3;
+    uint64_t  next_pen_hall_ms;
+    uint64_t  pen_settle_until_ms;
+    uint64_t  pen_settle_next_ms;
     int       refresh_got_any;
     uint32_t  refresh_fg1_rm;
     uint32_t  refresh_fg1_fcc;
