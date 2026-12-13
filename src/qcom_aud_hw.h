@@ -55,6 +55,7 @@ extern "C" {
 #define CIRRUS_HALO_YM_UNPACKED_BASE 0x03400000U
 #define CIRRUS_HALO_PM_PACKED_BASE   0x03800000U
 
+/* 1:1 with Linux drivers/firmware/cirrus/cs_dsp.c cs_dsp_halo_region_to_reg() */
 QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_offset)
 {
     if (word_offset >= 0x00200000U) {
@@ -62,16 +63,16 @@ QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_of
     }
     switch (mem_type) {
     case CIRRUS_WMFW_HALO_XM_PACKED:
-        return CIRRUS_HALO_XM_PACKED_BASE + (word_offset * 4U);
+        return (CIRRUS_HALO_XM_PACKED_BASE + (word_offset * 3U)) & ~3U;
     case CIRRUS_WMFW_XM:
         return CIRRUS_HALO_XM_UNPACKED_BASE + (word_offset * 4U);
     case CIRRUS_WMFW_HALO_YM_PACKED:
-        return CIRRUS_HALO_YM_PACKED_BASE + (word_offset * 4U);
+        return (CIRRUS_HALO_YM_PACKED_BASE + (word_offset * 3U)) & ~3U;
     case CIRRUS_WMFW_YM:
         return CIRRUS_HALO_YM_UNPACKED_BASE + (word_offset * 4U);
     case CIRRUS_WMFW_HALO_PM_PACKED:
     case CIRRUS_WMFW_PM:
-        return CIRRUS_HALO_PM_PACKED_BASE + (word_offset * 4U);
+        return CIRRUS_HALO_PM_PACKED_BASE + (word_offset * 5U);
     case CIRRUS_WMFW_ABSOLUTE:
     case CIRRUS_WMDR_ABSOLUTE:
         return word_offset;

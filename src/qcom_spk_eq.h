@@ -67,11 +67,9 @@ extern "C" {
 #define QCOMAUD_SPK_EQ_PACK_VBASS(lvl)          ((((uint32_t)(lvl)) & 0xFU) << QCOMAUD_SPK_EQ_VBASS_SHIFT)
 #define QCOMAUD_SPK_EQ_PACK_WIDE(lvl)           ((((uint32_t)(lvl)) & 0xFU) << QCOMAUD_SPK_EQ_WIDE_SHIFT)
 
-#define QCOMAUD_SPK_EQ_DEFAULT_ENHANCE_FLAGS ( \
-    QCOMAUD_SPK_EQ_FLAG_SOFTCLIP | \
-    QCOMAUD_SPK_EQ_FLAG_LOUDNESS | QCOMAUD_SPK_EQ_PACK_LOUDNESS(6U) | \
-    QCOMAUD_SPK_EQ_FLAG_VBASS    | QCOMAUD_SPK_EQ_PACK_VBASS(5U)    | \
-    QCOMAUD_SPK_EQ_FLAG_WIDE     | QCOMAUD_SPK_EQ_PACK_WIDE(5U) )
+/* Default flags: pure official DAX speaker_landscape EQ + safety soft-clipper only.
+ * Optional DSP effects (Loudness / Virtual Bass / Soundstage) are OFF by default. */
+#define QCOMAUD_SPK_EQ_DEFAULT_ENHANCE_FLAGS (QCOMAUD_SPK_EQ_FLAG_SOFTCLIP)
 
 /* Filter metadata types (for UI readback; DSP runs exact Q5.27 biquad coeffs) */
 #define QCOMAUD_EQ_FILTER_BYPASS                0U
@@ -92,12 +90,12 @@ extern "C" {
 #define QCOMAUD_EQ_PRESET_CUSTOM                255U
 
 /* CS35L43 AMP_GAIN (0x6C04): AMP_GAIN_ZC (bit 10) | AMP_GAIN_PCM (bits 9:5, 0.5 + N*1.0 dB) */
-#define QCOMAUD_CS35L43_WOOFER_GAIN_PCM         18U /* +18.5 dB (sheng stock Amp_18p5) */
-#define QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB  3U /* -3.0 dB -> +15.5 dB on TLH/BLH (open highs without harshness) */
+#define QCOMAUD_CS35L43_WOOFER_GAIN_PCM         18U /* +18.5 dB (sheng stock Amp_18p5 on all 6 amps) */
+#define QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB  0U /* 0 dB trim: official Halo DSP Tweeter-2K5 / Woofer-2K5 crossover + uniform +18.5 dB */
 #define QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB     18U
 
-/* Default pre-gain = -2.70 dB (round(10^(-2.70/20) * 32768) = 24026) */
-#define QCOMAUD_SPK_EQ_PREGAIN_Q15              24026U
+/* Default pre-gain = -2.16 dB (round(10^(-2.16/20) * 32768) = 25566) so peak <= 0.0 dBFS */
+#define QCOMAUD_SPK_EQ_PREGAIN_Q15              25566U
 
 /* IOCTL codes for \\.\WinShengAudioEq (FILE_DEVICE_UNKNOWN = 0x22, METHOD_BUFFERED = 0) */
 #define IOCTL_WINSHENG_AUD_GET_EQ               0x00222004U
@@ -162,14 +160,17 @@ typedef struct _QCOMAUD_SPK_EQ_STATE {
     int64_t env_q16;
 } QCOMAUD_SPK_EQ_STATE;
 
-/* Default 6-stage sheng speaker_landscape Q5.27 coefficients (balanced Hi-Fi / ViPER clarity) */
-static const QCOMAUD_BIQUAD_Q27 g_QcomAudPixelOsStages[6] = {
-    {  133538944, -267077889,  133538944,  267074428, -132863622 }, /* HP 55 Hz Q=0.71 */
-    {  134632557, -266218707,  131621791,  266218707, -132036621 }, /* PK 125 Hz +2.8 dB Q=0.85 */
-    {  133153670, -259019339,  126466878,  259019339, -125402820 }, /* PK 520 Hz -2.4 dB Q=1.15 */
-    {  136910712, -226009513,  100729753,  226009513, -103422737 }, /* PK 2400 Hz +1.4 dB Q=1.10 */
-    {  129036806, -179703821,   93089333,  179703821,  -87908411 }, /* PK 4800 Hz -2.2 dB Q=1.60 */
-    {  147819706,  -42386536,   31595444,   24797124,  -27608010 }  /* HS 10500 Hz +1.5 dB Q=0.75 */
+/* Official Xiaomi sheng odm/etc/dolby/dax-default.xml (speaker_landscape, 48 kHz) 7-stage Q5.27 fit:
+ *   47Hz -1.5, 141..234Hz ~0..+0.4, 469..844Hz -6.6..-3.4 notch, 1688..3000Hz +1.3..+2.0 presence,
+ *   4688Hz -2.9 dip, 7125..13875Hz -7.3..-11.5..-8.3 treble roll-off (1.31 dB RMS across all 20 DAX bands). */
+static const QCOMAUD_BIQUAD_Q27 g_QcomAudPixelOsStages[7] = {
+    {  133699076, -267398152,  133699076,  267396132, -133182445 }, /* HP   42 Hz  0.0 dB Q=0.71 */
+    {  134517870, -265150748,  130733088,  265150748, -131033231 }, /* PK  210 Hz +1.5 dB Q=1.05 */
+    {  130837764, -254640066,  124348676,  254640066, -120968712 }, /* PK  500 Hz -6.2 dB Q=0.90 */
+    {  138808099, -230535313,  102100665,  230535313, -106691036 }, /* PK 2250 Hz +2.5 dB Q=1.10 */
+    {  130433312, -193827722,  106651152,  193827722, -102866736 }, /* PK 4688 Hz -2.4 dB Q=2.50 */
+    {  119062578,  -78000018,   84761292,   78000018,  -69606142 }, /* PK 9000 Hz -5.5 dB Q=2.00 */
+    {   77894100,  -30176782,   21924668,  114080307,  -49504565 }  /* HS 8200 Hz -7.2 dB Q=0.85 */
 };
 
 /* Fixed-frequency Q5.27 auxiliary biquads (48 kHz, Jury-verified unconditionally stable) */
@@ -181,15 +182,15 @@ static const QCOMAUD_BIQUAD_Q27 g_QcomAudVbassHrmBpf = {   1400434,          0, 
 static const QCOMAUD_BIQUAD_Q27 g_QcomAudWideSideHpf = { 131026217, -262052434,  131026217,  261976535, -127910605 }; /* HPF 260 Hz Q=0.71 */
 
 static const QCOMAUD_EQ_BAND_META g_QcomAudPixelOsMeta[QCOMAUD_SPK_EQ_MAX_STAGES] = {
-    { QCOMAUD_EQ_FILTER_HIGHPASS,  1U,    55U,    0,  71U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   125U,   28,  85U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   520U,  -24, 115U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  2400U,   14, 110U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  4800U,  -22, 160U },
-    { QCOMAUD_EQ_FILTER_HIGHSHELF, 1U, 10500U,   15,  75U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   0U,   250U,    0, 100U },
+    { QCOMAUD_EQ_FILTER_HIGHPASS,  1U,    42U,    0,  71U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   210U,   15, 105U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   500U,  -62,  90U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  2250U,   25, 110U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  4688U,  -24, 250U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  9000U,  -55, 200U },
+    { QCOMAUD_EQ_FILTER_HIGHSHELF, 1U,  8200U,  -72,  85U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   0U,   120U,    0, 100U },
     { QCOMAUD_EQ_FILTER_PEAKING,   0U,  1000U,    0, 100U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   0U,  8000U,    0, 100U },
     { QCOMAUD_EQ_FILTER_PEAKING,   0U, 14000U,    0, 100U }
 };
 
@@ -232,12 +233,12 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_init_pixelos_default(QCOMAUD_SPK_EQ_BLOB *
     blob->mode            = QCOMAUD_SPK_EQ_MODE_ACTIVE;
     blob->tweeter_trim_db = QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB;
     blob->pre_gain_q15    = QCOMAUD_SPK_EQ_PREGAIN_Q15;
-    blob->num_stages      = 6U;
+    blob->num_stages      = 7U;
     blob->preset_id       = QCOMAUD_EQ_PRESET_PIXELOS;
-    for (uint32_t i = 0U; i < 6U; i++) {
+    for (uint32_t i = 0U; i < 7U; i++) {
         blob->stages[i] = g_QcomAudPixelOsStages[i];
     }
-    for (uint32_t i = 6U; i < QCOMAUD_SPK_EQ_MAX_STAGES; i++) {
+    for (uint32_t i = 7U; i < QCOMAUD_SPK_EQ_MAX_STAGES; i++) {
         blob->stages[i].b0 = (int32_t)QCOMAUD_SPK_EQ_QONE;
     }
     for (uint32_t i = 0U; i < QCOMAUD_SPK_EQ_MAX_STAGES; i++) {

@@ -186,6 +186,10 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define PACKING_4X8_MSB_CFG1    0x000FFEFEU
 #define I2C_100K_SER_M_CLK_CFG  ((7U << 4) | 1U)
 #define I2C_100K_SCL_COUNTERS   ((10U << 20) | (11U << 10) | 26U)
+#define I2C_400K_SER_M_CLK_CFG  ((2U << 4) | 1U)
+#define I2C_400K_SCL_COUNTERS   ((5U << 20) | (11U << 10) | 22U)
+#define I2C_1M_SER_M_CLK_CFG    ((1U << 4) | 1U)
+#define I2C_1M_SCL_COUNTERS     ((2U << 20) | (8U << 10) | 18U)
 
 /* GLink / GPR / AudioReach / PRM Wire IDs */
 #define GLINK_CMD_VERSION           0U
@@ -311,6 +315,34 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_ASP_FRAME_CTRL5     0x00004820U
 #define CS35L43_ASP_DATA_CTRL5      0x00004840U
 #define CS35L43_DACPCM1_INPUT       0x00004C00U
+#define CS35L43_DSP1RX1_INPUT       0x00004C40U
+#define CS35L43_DSP1RX2_INPUT       0x00004C44U
+#define CS35L43_DSP1RX3_INPUT       0x00004C48U
+#define CS35L43_DSP1RX4_INPUT       0x00004C4CU
+#define CS35L43_DSP1RX5_INPUT       0x00004C50U
+#define CS35L43_DSP1RX6_INPUT       0x00004C54U
+#define CS35L43_PWRMGT_CTL          0x00002900U
+#define CS35L43_MEM_RDY             0x00000002U
+#define CS35L43_PLL_FORCE_EN_MASK   0x00010000U
+#define CS35L43_INPUT_SRC_ASPRX1    0x08U
+#define CS35L43_INPUT_SRC_VMON      0x18U
+#define CS35L43_INPUT_SRC_IMON      0x19U
+#define CS35L43_INPUT_SRC_VPMON     0x28U
+#define CS35L43_INPUT_SRC_VBSTMON   0x29U
+#define CS35L43_INPUT_DSP_TX5       0x36U
+#define CS35L43_BLK_MON_ADCS_MASK   0x00003700U /* IMON|VMON|TEMPMON|VBSTMON|VPMON */
+#define CS35L43_DSP_VIRTUAL1_MBOX_1 0x00013020U
+#define CS35L43_MBOX_CMD_PREVENT_HIB 0x02000003U
+#define CS35L43_MBOX_CMD_AUDIO_PLAY  0x0B000001U
+#define CS35L43_MBOX_CMD_AUDIO_PAUSE 0x0B000002U
+#define CS35L43_DSP1_CORE_SOFT_RST  0x02B80010U
+#define CS35L43_DSP1_CCM_CORE_CTRL  0x02BC1000U
+#define CS35L43_DSP1_MPU_BASE       0x02BC3000U
+#define CS35L43_DSP1_MPU_LOCK_CFG   0x02BC3140U
+#define CS35L43_HALO_CORE_EN        0x00000001U
+#define CS35L43_HALO_CORE_RESET     0x00000200U
+#define CS35L43_HALO_STATE_BOOT_DONE 2U
+#define CS35L43_ALG_ID_AUDIO_SYSTEM 0x0005F212U
 #define CS35L43_AMP_CTRL            0x00006000U
 #define CS35L43_VPBR_CONFIG         0x00006404U
 #define CS35L43_AMP_GAIN            0x00006C04U
@@ -484,12 +516,22 @@ static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
             QCOMAUD_SPK_EQ_BLOB tmp;
             RtlCopyMemory(&tmp, kv->Data, sizeof(tmp));
             if (qcomaud_spk_eq_validate_blob(&tmp)) {
-                /* Auto-migrate untouched legacy v2.4.0 default blob (-6dB tweeter / -6dB 520Hz) to v2.4.1 tuning */
-                if (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
+                /* Auto-migrate untouched legacy v2.4.0 (-6dB 520Hz / trim=6) or v2.4.1/v2.4.2
+                 * (ViPER +2.8dB 125Hz / +1.5dB 10.5kHz / trim=3) default Preset 0 blobs to the
+                 * official sheng dax-default.xml speaker_landscape tuning (7 stages, DSP effects OFF). */
+                BOOLEAN isLegacyV240 = (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
                     tmp.tweeter_trim_db == 6U &&
                     tmp.num_stages == 6U &&
                     tmp.meta[2].freq_hz == 520U &&
-                    tmp.meta[2].gain_db_x10 == -60) {
+                    tmp.meta[2].gain_db_x10 == -60);
+                BOOLEAN isLegacyV241 = (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
+                    tmp.tweeter_trim_db == 3U &&
+                    tmp.num_stages == 6U &&
+                    tmp.meta[1].freq_hz == 125U &&
+                    tmp.meta[1].gain_db_x10 == 28 &&
+                    tmp.meta[5].freq_hz == 10500U &&
+                    tmp.meta[5].gain_db_x10 == 15);
+                if (isLegacyV240 || isLegacyV241) {
                     qcomaud_spk_eq_init_pixelos_default(&tmp);
                 }
                 *OutBlob = tmp;
@@ -910,6 +952,9 @@ struct _QCOM_AUD_HW {
     BOOLEAN             ClocksOn;
     BOOLEAN             GraphOpen;
     BOOLEAN             AmpsPowered;
+    BOOLEAN             HaloDspActive[6];
+    uint32_t            HaloStateReg[6];
+    uint32_t            AudioStateReg[6];
     uint32_t            MemHandle;
     ULONG               CaptureProbeMode;
     ULONG               InspectSpkProtFw;
@@ -3588,7 +3633,7 @@ static VOID GeniI2cAbort(volatile uint8_t *se) {
     Wr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
 }
 
-static VOID GeniI2cSetup(volatile uint8_t *se) {
+static VOID GeniI2cSetupSpeed(volatile uint8_t *se, uint32_t clkCfg, uint32_t sclCounters) {
     Wr32(se, SE_GSI_EVENT_EN, 0U);
     Wr32(se, SE_IRQ_EN, 0U);
     Wr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
@@ -3610,10 +3655,63 @@ static VOID GeniI2cSetup(volatile uint8_t *se) {
     Wr32(se, SE_GENI_RX_PACKING_CFG0, PACKING_4X8_MSB_CFG0);
     Wr32(se, SE_GENI_RX_PACKING_CFG1, PACKING_4X8_MSB_CFG1);
     Wr32(se, SE_GENI_CLK_SEL, 0U);
-    Wr32(se, GENI_SER_M_CLK_CFG, I2C_100K_SER_M_CLK_CFG);
-    Wr32(se, SE_I2C_SCL_COUNTERS, I2C_100K_SCL_COUNTERS);
+    Wr32(se, GENI_SER_M_CLK_CFG, clkCfg);
+    Wr32(se, SE_I2C_SCL_COUNTERS, sclCounters);
     Wr32(se, SE_GENI_TX_WATERMARK, 0U);
     Wr32(se, SE_GENI_RX_WATERMARK, 1U);
+}
+
+static VOID GeniI2cSetup(volatile uint8_t *se) {
+    GeniI2cSetupSpeed(se, I2C_400K_SER_M_CLK_CFG, I2C_400K_SCL_COUNTERS);
+}
+
+static uint32_t CsWriteBurstChunk(volatile uint8_t *se, uint8_t addr7, uint32_t reg,
+                                  const uint8_t *data, uint32_t chunkLen,
+                                  uint32_t clkCfg, uint32_t sclCounters) {
+    if (Rd32(se, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) return 0xE0000002U;
+    GeniI2cSetupSpeed(se, clkCfg, sclCounters);
+
+    uint32_t w0 = ((reg >> 24) & 0xFFU) | (((reg >> 16) & 0xFFU) << 8) |
+                  (((reg >> 8) & 0xFFU) << 16) | ((reg & 0xFFU) << 24);
+    uint32_t mp = ((uint32_t)(addr7 & 0x7FU) << I2C_SLV_ADDR_SHFT);
+    Wr32(se, SE_I2C_TX_TRANS_LEN, 4U + chunkLen);
+    Wr32(se, SE_GENI_M_CMD0, (I2C_OP_WRITE << 27) | mp);
+    Wr32(se, SE_GENI_TX_FIFOn, w0);
+    for (uint32_t off = 0U; off < chunkLen; off += 4U) {
+        uint32_t w = (uint32_t)data[off] | ((uint32_t)data[off + 1U] << 8) |
+                     ((uint32_t)data[off + 2U] << 16) | ((uint32_t)data[off + 3U] << 24);
+        Wr32(se, SE_GENI_TX_FIFOn, w);
+    }
+
+    uint32_t st = 0; BOOLEAN done = FALSE;
+    for (ULONG t = 0; t < 8000U; t++) {
+        st = Rd32(se, SE_GENI_M_IRQ_STATUS);
+        if (st & (M_CMD_DONE_EN | M_I2C_ERR_MASK)) { Wr32(se, SE_GENI_M_IRQ_CLEAR, st); done = TRUE; break; }
+        KeStallExecutionProcessor(5U);
+    }
+    if (!done || (st & M_I2C_ERR_MASK)) { GeniI2cAbort(se); return done ? st : 0xE0000040U; }
+    return 0U;
+}
+
+/* Write raw big-endian WMFW/WMDR bytes to CS35L43 Halo DSP memory in 48-byte bursts
+ * (13 FIFO words <= 16-word GENI TX FIFO) at 1 MHz (per sheng.dts) with 400 kHz fallback. */
+static uint32_t CsWriteBurst(volatile uint8_t *se, uint8_t addr7, uint32_t reg,
+                             const uint8_t *data, uint32_t len) {
+    if (!data || (len & 3U) != 0U) return 0xE0000050U;
+    uint32_t pos = 0U;
+    while (pos < len) {
+        uint32_t chunk = len - pos;
+        if (chunk > 48U) chunk = 48U;
+        uint32_t err = CsWriteBurstChunk(se, addr7, reg + pos, data + pos, chunk,
+                                         I2C_1M_SER_M_CLK_CFG, I2C_1M_SCL_COUNTERS);
+        if (err != 0U) {
+            err = CsWriteBurstChunk(se, addr7, reg + pos, data + pos, chunk,
+                                    I2C_400K_SER_M_CLK_CFG, I2C_400K_SCL_COUNTERS);
+            if (err != 0U) return err;
+        }
+        pos += chunk;
+    }
+    return 0U;
 }
 
 static uint32_t CsReadReg32(volatile uint8_t *se, uint8_t addr7, uint32_t reg, uint32_t *valOut) {
@@ -3691,11 +3789,15 @@ static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
 static VOID CsApplyTweeterGainLocked(QCOM_AUD_HW *Hw, ULONG Mode, ULONG TrimDb) {
     if (!Hw || !Hw->AmpsPowered) return;
     if (Hw->SeTop) {
-        uint32_t regTlh = qcomaud_cs35l43_amp_gain_reg(0, 0x41U, Mode, TrimDb);
+        /* When Halo DSP Tweeter-2K5 crossover is active, use TrimDb directly (default 0 dB -> +18.5 dB).
+         * Only apply -6 dB protective fallback trim if Halo DSP failed to load (raw ASP bypass). */
+        ULONG effTlh = (!Hw->HaloDspActive[1] && Mode == QCOMAUD_SPK_EQ_MODE_ACTIVE && TrimDb == 0U) ? 6U : TrimDb;
+        uint32_t regTlh = qcomaud_cs35l43_amp_gain_reg(0, 0x41U, Mode, effTlh);
         (void)CsUpdateBits32(Hw->SeTop, 0x41U, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), regTlh);
     }
     if (Hw->Se6) {
-        uint32_t regBlh = qcomaud_cs35l43_amp_gain_reg(1, 0x40U, Mode, TrimDb);
+        ULONG effBlh = (!Hw->HaloDspActive[3] && Mode == QCOMAUD_SPK_EQ_MODE_ACTIVE && TrimDb == 0U) ? 6U : TrimDb;
+        uint32_t regBlh = qcomaud_cs35l43_amp_gain_reg(1, 0x40U, Mode, effBlh);
         (void)CsUpdateBits32(Hw->Se6, 0x40U, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), regBlh);
     }
 }
@@ -3717,102 +3819,245 @@ static VOID UnlockMutex(PKMUTEX m) {
     (void)KeReleaseMutex(m, FALSE);
 }
 
-#define QCOMAUD_SPKPROT_MAX_FW_BYTES 131072U
+#define QCOMAUD_SPKPROT_MAX_FW_BYTES 65536U
+#define QCOMAUD_HALO_MAX_ALGS        48U
 
-typedef struct _QCOMAUD_WMFW_INSPECT_SCRATCH {
-    cirrus_wmfw_summary Summary;
-    cirrus_wmfw_iter    Iter;
-    cirrus_wmfw_region  Region;
-    uint8_t             FwBuf[QCOMAUD_SPKPROT_MAX_FW_BYTES];
-} QCOMAUD_WMFW_INSPECT_SCRATCH;
+typedef struct _QCOMAUD_HALO_ALG_ENTRY {
+    uint32_t Id;
+    uint32_t XmBase;
+    uint32_t YmBase;
+} QCOMAUD_HALO_ALG_ENTRY;
 
-static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, QCOMAUD_WMFW_INSPECT_SCRATCH *Scratch) {
-    UNICODE_STRING u;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK isb;
-    HANDLE fh = NULL;
-    LARGE_INTEGER off0;
+typedef struct _QCOMAUD_HALO_SCRATCH {
+    cirrus_wmfw_summary    WmfwSum;
+    cirrus_wmfw_iter       WmfwIter;
+    cirrus_wmfw_region     WmfwReg;
+    cirrus_wmdr_summary    WmdrSum;
+    cirrus_wmdr_iter       WmdrIter;
+    cirrus_wmdr_block      WmdrBlk;
+    QCOMAUD_HALO_ALG_ENTRY Algs[QCOMAUD_HALO_MAX_ALGS];
+    uint8_t                WmfwBuf[QCOMAUD_SPKPROT_MAX_FW_BYTES];
+    uint8_t                WmdrBuf[QCOMAUD_SPKPROT_MAX_FW_BYTES];
+} QCOMAUD_HALO_SCRATCH;
 
-    RtlInitUnicodeString(&u, Path);
-    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    NTSTATUS st = ZwCreateFile(&fh, GENERIC_READ, &oa, &isb, NULL, 0,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
-                               FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    if (!NT_SUCCESS(st)) {
-        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw open %S skipped st=0x%08x (keeping ASP bypass 0x08 & -6.0 dB ceiling)\r\n",
-                     I2cAddr, Path, st);
-        return;
+static BOOLEAN CsReadFwFile(PCWSTR Path1, PCWSTR Path2, uint8_t *Dst, ULONG Cap, ULONG *OutLen) {
+    PCWSTR paths[2] = { Path1, Path2 };
+    for (int i = 0; i < 2; i++) {
+        if (!paths[i]) continue;
+        UNICODE_STRING u;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK isb;
+        HANDLE fh = NULL;
+        LARGE_INTEGER off0;
+
+        RtlInitUnicodeString(&u, paths[i]);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        NTSTATUS st = ZwCreateFile(&fh, GENERIC_READ, &oa, &isb, NULL, 0,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                                   FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        if (!NT_SUCCESS(st)) continue;
+
+        off0.QuadPart = 0;
+        st = ZwReadFile(fh, NULL, NULL, NULL, &isb, Dst, Cap, &off0, NULL);
+        ZwClose(fh);
+        if (NT_SUCCESS(st) && isb.Information > 0U) {
+            *OutLen = (ULONG)isb.Information;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static uint32_t CsHaloConfigureMpu(volatile uint8_t *se, uint8_t addr7) {
+    uint32_t err = 0U;
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_MPU_LOCK_CFG, 0x00005555U);
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_MPU_LOCK_CFG, 0x0000AAAAU);
+    for (uint32_t b = 0U; b < 4U; b++) {
+        uint32_t base = CS35L43_DSP1_MPU_BASE + b * 0x18U;
+        err |= CsWriteReg32(se, addr7, base + 0x00U, 0xFFFFFFFFU); /* XMEM */
+        err |= CsWriteReg32(se, addr7, base + 0x04U, 0xFFFFFFFFU); /* YMEM */
+        err |= CsWriteReg32(se, addr7, base + 0x08U, 0xFFFFFFFFU); /* WINDOW */
+        err |= CsWriteReg32(se, addr7, base + 0x0CU, 0xFFFFFFFFU); /* XREG */
+        err |= CsWriteReg32(se, addr7, base + 0x14U, 0xFFFFFFFFU); /* YREG */
+    }
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_MPU_LOCK_CFG, 0x00000000U);
+    return err;
+}
+
+/* Boot official Xiaomi sheng CS35L43 Halo DSP (.wmfw + per-speaker .bin) 1:1 with Linux cs_dsp.c & cs35l43.c.
+ * Provides authentic 2.5 kHz hardware 2-way crossover (Tweeter-2K5 / Woofer-2K5), Protect Lite, PDL, and PICL. */
+static BOOLEAN CsBootHaloDspOneLocked(volatile uint8_t *se, uint8_t addr7, const char *prefix,
+                                      const uint8_t *wmfwBuf, ULONG wmfwLen,
+                                      const uint8_t *wmdrBuf, ULONG wmdrLen,
+                                      QCOMAUD_HALO_SCRATCH *sc,
+                                      uint32_t *outHaloStateReg, uint32_t *outAudioStateReg) {
+    /* 1. Force PLL clock during Halo preload, stop & soft-reset Halo core */
+    (void)CsUpdateBits32(se, addr7, CS35L43_REFCLK_INPUT, CS35L43_PLL_FORCE_EN_MASK, CS35L43_PLL_FORCE_EN_MASK);
+    uint32_t err = CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, 0U);
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CORE_SOFT_RST, 1U);
+    if (err != 0U) {
+        QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo reset err=0x%x\r\n", prefix, addr7, err);
+        return FALSE;
     }
 
-    off0.QuadPart = 0;
-    st = ZwReadFile(fh, NULL, NULL, NULL, &isb, Scratch->FwBuf, QCOMAUD_SPKPROT_MAX_FW_BYTES, &off0, NULL);
-    ZwClose(fh);
-    ULONG fwLen = (ULONG)isb.Information;
-    if (!NT_SUCCESS(st) || fwLen == 0U) {
-        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw read %S failed st=0x%08x len=%u\r\n",
-                     I2cAddr, Path, st, fwLen);
-        return;
-    }
-
-    int vrc = cirrus_wmfw_validate(Scratch->FwBuf, (size_t)fwLen, &Scratch->Summary, NULL, NULL);
-    if (vrc != CIRRUS_FW_OK) {
-        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw validate %S failed rc=%d (%s) err_off=%u\r\n",
-                     I2cAddr, Path, vrc, cirrus_fw_strerror(vrc), (ULONG)Scratch->Summary.error_offset);
-        return;
-    }
-
-    uint32_t regCount = 0U, memRegCount = 0U, totalPayload = 0U;
-    uint32_t firstHaloAddr = 0U, lastHaloAddr = 0U;
-    int irc = cirrus_wmfw_iter_init(&Scratch->Iter, Scratch->FwBuf, (size_t)fwLen);
+    /* 2. Stream WMFW memory regions into Halo PM/XM/YM */
+    int irc = cirrus_wmfw_iter_init(&sc->WmfwIter, wmfwBuf, (size_t)wmfwLen);
     while (irc == CIRRUS_FW_OK) {
-        irc = cirrus_wmfw_iter_next(&Scratch->Iter, &Scratch->Region);
+        irc = cirrus_wmfw_iter_next(&sc->WmfwIter, &sc->WmfwReg);
         if (irc != CIRRUS_FW_OK) break;
-        regCount++;
-        totalPayload += Scratch->Region.len;
-        uint32_t haloAddr = cirrus_halo_dsp_addr(Scratch->Region.type, Scratch->Region.offset);
-        if (haloAddr != 0U) {
-            if (memRegCount < 4U) {
-                QcomAudLogFmt("[CS35L43 @0x%02x] WMFW mem_reg[%u] type=0x%02x(%s) word_off=0x%06x halo_i2c_addr=0x%08x len=%u\r\n",
-                             I2cAddr, memRegCount, Scratch->Region.type,
-                             cirrus_wmfw_region_name(Scratch->Region.type),
-                             Scratch->Region.offset, haloAddr, Scratch->Region.len);
-            }
-            if (firstHaloAddr == 0U) firstHaloAddr = haloAddr;
-            lastHaloAddr = haloAddr;
-            memRegCount++;
+        if (!cirrus_wmfw_is_mem_region(sc->WmfwReg.type)) continue;
+        uint32_t reg = cirrus_halo_dsp_addr(sc->WmfwReg.type, sc->WmfwReg.offset);
+        if (reg == 0U || sc->WmfwReg.len == 0U) continue;
+        err = CsWriteBurst(se, addr7, reg, sc->WmfwReg.data, sc->WmfwReg.len);
+        if (err != 0U) {
+            QcomAudLogFmt("[CS35L43 %s @0x%02x] WMFW write reg=0x%08x len=%u err=0x%x\r\n",
+                          prefix, addr7, reg, sc->WmfwReg.len, err);
+            return FALSE;
         }
     }
 
-    QcomAudLogFmt("[CS35L43 @0x%02x] WMFW %S OK: core=%u ver=%u rev=0x%04x regions=%u (mem=%u alg=%u coeffs=%u) mem_bytes=%llu total_payload=%u halo_i2c=[0x%08x..0x%08x] (raw ASP bypass 0x08 & -6.0 dB cap kept)\r\n",
-                 I2cAddr, Path,
-                 Scratch->Summary.hdr.core, Scratch->Summary.hdr.ver, Scratch->Summary.hdr.rev,
-                 regCount, Scratch->Summary.mem_regions, Scratch->Summary.alg_regions,
-                 Scratch->Summary.coeffs, (ULONGLONG)Scratch->Summary.mem_bytes,
-                 totalPayload, firstHaloAddr, lastHaloAddr);
-}
+    /* 3. Read unpacked Halo v3 ID header + algorithm table from XM_UNPACKED24 (0x02800000) */
+    uint32_t idHdr[10] = { 0 };
+    for (uint32_t i = 0U; i < 10U; i++) {
+        err |= CsReadReg32(se, addr7, CIRRUS_HALO_XM_UNPACKED_BASE + i * 4U, &idHdr[i]);
+    }
+    uint32_t fwId    = idHdr[3] & 0x00FFFFFFU;
+    uint32_t fwXm    = idHdr[5] & 0x00FFFFFFU;
+    uint32_t fwYm    = idHdr[7] & 0x00FFFFFFU;
+    uint32_t nAlgs   = idHdr[9] & 0x00FFFFFFU;
+    if (err != 0U || fwId == 0U || nAlgs == 0U || (nAlgs + 1U) > QCOMAUD_HALO_MAX_ALGS) {
+        QcomAudLogFmt("[CS35L43 %s @0x%02x] Bad Halo ID hdr err=0x%x core=0x%x fw=0x%x nAlgs=%u\r\n",
+                      prefix, addr7, err, idHdr[0], fwId, nAlgs);
+        return FALSE;
+    }
 
-static VOID InspectCs35l43SpkProtFwLocked(QCOM_AUD_HW *Hw) {
-    Hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", Hw->InspectSpkProtFw);
-    if (Hw->InspectSpkProtFw != 1U) {
-        return;
+    uint32_t algCount = 0U;
+    sc->Algs[algCount].Id     = fwId;
+    sc->Algs[algCount].XmBase = fwXm;
+    sc->Algs[algCount].YmBase = fwYm;
+    algCount++;
+
+    uint32_t haloStateReg  = cirrus_halo_dsp_addr(CIRRUS_WMFW_XM, fwXm);
+    uint32_t audioStateReg = 0U;
+    for (uint32_t i = 0U; i < nAlgs; i++) {
+        uint32_t baseOff = CIRRUS_HALO_XM_UNPACKED_BASE + (10U + i * 6U) * 4U;
+        uint32_t aId = 0U, aXm = 0U, aYm = 0U;
+        err |= CsReadReg32(se, addr7, baseOff + 0x00U, &aId);
+        err |= CsReadReg32(se, addr7, baseOff + 0x08U, &aXm);
+        err |= CsReadReg32(se, addr7, baseOff + 0x10U, &aYm);
+        if (err != 0U) return FALSE;
+        aId &= 0x00FFFFFFU; aXm &= 0x00FFFFFFU; aYm &= 0x00FFFFFFU;
+        sc->Algs[algCount].Id     = aId;
+        sc->Algs[algCount].XmBase = aXm;
+        sc->Algs[algCount].YmBase = aYm;
+        algCount++;
+        if (aId == CS35L43_ALG_ID_AUDIO_SYSTEM) {
+            /* AUDIO_STATE is coeff offset 0x0B in XM_UNPACKED24 */
+            audioStateReg = cirrus_halo_dsp_addr(CIRRUS_WMFW_XM, aXm) + (0x0BU * 4U);
+        }
     }
-    QCOMAUD_WMFW_INSPECT_SCRATCH *scratch = (QCOMAUD_WMFW_INSPECT_SCRATCH *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(QCOMAUD_WMFW_INSPECT_SCRATCH), QCOM_AUDIO_TAG);
-    if (!scratch) {
-        QcomAudLogFmt("[CS35L43] InspectSpkProtFw pool alloc failed\r\n");
-        return;
+
+    /* 4. Stream per-speaker WMDR (.bin) tuning blocks (relocated by algorithm XM/YM base) */
+    uint32_t blkWritten = 0U;
+    irc = cirrus_wmdr_iter_init(&sc->WmdrIter, wmdrBuf, (size_t)wmdrLen);
+    while (irc == CIRRUS_FW_OK) {
+        irc = cirrus_wmdr_iter_next(&sc->WmdrIter, &sc->WmdrBlk);
+        if (irc != CIRRUS_FW_OK) break;
+        if (cirrus_wmdr_is_text_block(sc->WmdrBlk.type) || sc->WmdrBlk.len == 0U) continue;
+        uint16_t rawType = sc->WmdrBlk.type;
+        uint32_t blkOff  = (uint32_t)sc->WmdrBlk.offset;
+        if ((rawType & 0xFF00U) == 0x0100U) {
+            /* Extended *_LONG block: 32-bit offset stored in sr/offset32 field */
+            blkOff = sc->WmdrBlk.sr;
+            rawType &= 0x00FFU;
+        }
+        uint32_t reg = 0U;
+        if (rawType == CIRRUS_WMDR_ABSOLUTE) {
+            reg = blkOff;
+        } else {
+            uint32_t algBase = 0U;
+            BOOLEAN found = FALSE;
+            for (uint32_t k = 0U; k < algCount; k++) {
+                if (sc->Algs[k].Id == sc->WmdrBlk.alg_id) {
+                    algBase = (rawType == CIRRUS_WMFW_YM || rawType == CIRRUS_WMFW_HALO_YM_PACKED)
+                              ? sc->Algs[k].YmBase : sc->Algs[k].XmBase;
+                    found = TRUE;
+                    break;
+                }
+            }
+            if (!found) continue;
+            uint32_t baseReg = cirrus_halo_dsp_addr(rawType, algBase);
+            if (baseReg == 0U) continue;
+            reg = baseReg + blkOff;
+        }
+        err = CsWriteBurst(se, addr7, reg, sc->WmdrBlk.data, sc->WmdrBlk.len);
+        if (err != 0U) {
+            QcomAudLogFmt("[CS35L43 %s @0x%02x] WMDR write alg=0x%x reg=0x%08x len=%u err=0x%x\r\n",
+                          prefix, addr7, sc->WmdrBlk.alg_id, reg, sc->WmdrBlk.len, err);
+            return FALSE;
+        }
+        blkWritten++;
     }
-    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\sheng_adsp\\cs35l43-bot-dsp1-spk-prot.wmfw", 0x40U, scratch);
-    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\sheng_adsp\\cs35l43-rcv-dsp1-spk-prot.wmfw", 0x41U, scratch);
-    ExFreePoolWithTag(scratch, QCOM_AUDIO_TAG);
+
+    /* 5. Configure Halo MPU + MEM_RDY + start core (1:1 cs_dsp_halo_start_core) */
+    err = CsHaloConfigureMpu(se, addr7);
+    err |= CsWriteReg32(se, addr7, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_RESET | CS35L43_HALO_CORE_EN);
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_EN);
+    if (err != 0U) {
+        QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo start err=0x%x\r\n", prefix, addr7, err);
+        return FALSE;
+    }
+
+    uint32_t hState = 0U;
+    for (ULONG ms = 0U; ms < 80U; ms++) {
+        if (CsReadReg32(se, addr7, haloStateReg, &hState) == 0U && hState == CS35L43_HALO_STATE_BOOT_DONE) {
+            break;
+        }
+        SleepMs(2U);
+    }
+    if (hState != CS35L43_HALO_STATE_BOOT_DONE) {
+        QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo boot timeout (HALO_STATE=0x%x reg=0x%08x)\r\n",
+                      prefix, addr7, hState, haloStateReg);
+        (void)CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, 0U);
+        return FALSE;
+    }
+
+    /* Keep Halo awake (prevent hibernation) & restore normal PLL gating */
+    (void)CsWriteReg32(se, addr7, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_PREVENT_HIB);
+    (void)CsUpdateBits32(se, addr7, CS35L43_REFCLK_INPUT, CS35L43_PLL_FORCE_EN_MASK, 0U);
+    *outHaloStateReg  = haloStateReg;
+    *outAudioStateReg = audioStateReg;
+    QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo DSP BOOT_DONE: fw=0x%x algs=%u wmdr_blks=%u halo_st=%u\r\n",
+                  prefix, addr7, fwId, nAlgs, blkWritten, hState);
+    return TRUE;
 }
 
 static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
-    /* sheng 6x CS35L43: ch=0 -> SeTop (QUP1 SE5 @0x40..0x42, slot 0), ch=1 -> Se6 (QUP2 SE0 @0x40..0x42, slot 1) */
+    /* sheng 6x CS35L43:
+     *   ch=0 -> SeTop (QUP1 SE5, slot 0): 0x40=TRL(Woofer), 0x41=TLH(Tweeter), 0x42=TLL(Woofer)
+     *   ch=1 -> Se6   (QUP2 SE0, slot 1): 0x40=BLH(Tweeter), 0x41=BLL(Woofer), 0x42=BRL(Woofer) */
+    static const char * const kPrefixes[6] = { "TRL", "TLH", "TLL", "BLH", "BLL", "BRL" };
+    static PCWSTR const kBinPaths1[6] = {
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\trl-cs35l43-dsp1-spk-prot.bin",
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\tlh-cs35l43-dsp1-spk-prot.bin",
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\tll-cs35l43-dsp1-spk-prot.bin",
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\blh-cs35l43-dsp1-spk-prot.bin",
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\bll-cs35l43-dsp1-spk-prot.bin",
+        L"\\SystemRoot\\System32\\drivers\\cirrus\\brl-cs35l43-dsp1-spk-prot.bin"
+    };
+    static PCWSTR const kBinPaths2[6] = {
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\trl-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\tlh-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\tll-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\blh-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\bll-cs35l43-dsp1-spk-prot.bin",
+        L"\\??\\C:\\WinSheng\\firmware\\cirrus\\brl-cs35l43-dsp1-spk-prot.bin"
+    };
+
     volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
     ULONG upCount = 0;
 
-    InspectCs35l43SpkProtFwLocked(Hw);
     ULONG eqMode = QCOMAUD_SPK_EQ_MODE_ACTIVE;
     ULONG twTrim = QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB;
     {
@@ -3825,10 +4070,17 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
     Hw->SpeakerEqMode     = eqMode;
     Hw->TweeterGainTrimDb = twTrim;
 
+    /* Lazily allocate WMFW/WMDR scratch only if any amp does not already have Halo running */
+    QCOMAUD_HALO_SCRATCH *haloSc = NULL;
+    ULONG wmfwLen = 0U;
+    BOOLEAN wmfwLoaded = FALSE;
+    BOOLEAN wmfwTried  = FALSE;
+
     for (int ch = 0; ch < 2; ch++) {
         volatile uint8_t *se = buses[ch];
         if (!se) continue;
         for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+            uint32_t idx = (uint32_t)(ch * 3 + (int)(a - 0x40U));
             uint32_t did = 0, err = 0;
             if ((err = CsReadReg32(se, a, CS35L43_DEVID, &did)) != 0U || (did & 0xFFFFFFU) != 0x035A42U) {
                 QcomAudLogFmt("[CS35L43 bus%d @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", ch, a, did, err);
@@ -3848,7 +4100,7 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x04U << 24);
             err |= CsUpdateBits32(se, a, CS35L43_VPBR_CONFIG, 0xFF1FU, 8U | (3U << 8) | (5U << 12));
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES2, 1U << 12, 1U << 12);
-            /* Match mainline sheng.dts: no VBST_CTL_1 ceiling (Class-H default, LIM_EN=0) + 4000 mA BST_IPK */
+            /* Match mainline sheng.dts: Class-H default (LIM_EN=0) + 4000 mA BST_IPK */
             err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0U);
             err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, CS35L43_BST_IPK_MAINLINE);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
@@ -3864,13 +4116,77 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_ASP_FRAME_CTRL5, 0x3FU, (ch == 0) ? 0U : 1U);
             err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
-            err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
-            uint32_t ampGainReg = qcomaud_cs35l43_amp_gain_reg(ch, a, Hw->SpeakerEqMode, Hw->TweeterGainTrimDb);
+
+            /* Check if Halo DSP is already booted & healthy on this amp; otherwise load official .wmfw + .bin */
+            BOOLEAN haloOk = FALSE;
+            if (Hw->HaloDspActive[idx] && Hw->HaloStateReg[idx] != 0U) {
+                uint32_t ccm = 0U, hs = 0U;
+                if (CsReadReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, &ccm) == 0U &&
+                    (ccm & CS35L43_HALO_CORE_EN) != 0U &&
+                    CsReadReg32(se, a, Hw->HaloStateReg[idx], &hs) == 0U &&
+                    hs == CS35L43_HALO_STATE_BOOT_DONE) {
+                    haloOk = TRUE;
+                }
+            }
+            if (!haloOk) {
+                if (!wmfwTried) {
+                    wmfwTried = TRUE;
+                    haloSc = (QCOMAUD_HALO_SCRATCH *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, sizeof(QCOMAUD_HALO_SCRATCH), QCOM_AUDIO_TAG);
+                    if (haloSc &&
+                        CsReadFwFile(L"\\SystemRoot\\System32\\drivers\\cirrus\\cs35l43-dsp1-spk-prot.wmfw",
+                                     L"\\??\\C:\\WinSheng\\firmware\\cirrus\\cs35l43-dsp1-spk-prot.wmfw",
+                                     haloSc->WmfwBuf, QCOMAUD_SPKPROT_MAX_FW_BYTES, &wmfwLen) &&
+                        cirrus_wmfw_validate(haloSc->WmfwBuf, (size_t)wmfwLen, &haloSc->WmfwSum, NULL, NULL) == CIRRUS_FW_OK) {
+                        wmfwLoaded = TRUE;
+                    } else {
+                        QcomAudLogFmt("[CS35L43] Official Halo WMFW unavailable (falling back to ASP bypass 0x08)\r\n");
+                    }
+                }
+                if (wmfwLoaded && haloSc) {
+                    ULONG binLen = 0U;
+                    if (CsReadFwFile(kBinPaths1[idx], kBinPaths2[idx],
+                                     haloSc->WmdrBuf, QCOMAUD_SPKPROT_MAX_FW_BYTES, &binLen) &&
+                        cirrus_wmdr_validate(haloSc->WmdrBuf, (size_t)binLen, &haloSc->WmdrSum, NULL, NULL) == CIRRUS_FW_OK) {
+                        uint32_t hReg = 0U, aReg = 0U;
+                        if (CsBootHaloDspOneLocked(se, a, kPrefixes[idx],
+                                                   haloSc->WmfwBuf, wmfwLen,
+                                                   haloSc->WmdrBuf, binLen,
+                                                   haloSc, &hReg, &aReg)) {
+                            Hw->HaloStateReg[idx]  = hReg;
+                            Hw->AudioStateReg[idx] = aReg;
+                            haloOk = TRUE;
+                        }
+                    } else {
+                        QcomAudLogFmt("[CS35L43 %s @0x%02x] Missing/invalid WMDR .bin (ASP fallback)\r\n", kPrefixes[idx], a);
+                    }
+                }
+            }
+            Hw->HaloDspActive[idx] = haloOk;
+
+            if (haloOk) {
+                /* 1:1 Linux cs35l43.c + sheng HiFi.conf DSP routing: ASPRX1 + VI/VPMON/VBSTMON -> Halo DSP -> DACPCM1 */
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX2_INPUT, CS35L43_INPUT_SRC_ASPRX1);
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX3_INPUT, CS35L43_INPUT_SRC_VBSTMON);
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX4_INPUT, CS35L43_INPUT_SRC_IMON);
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX5_INPUT, CS35L43_INPUT_SRC_VMON);
+                err |= CsWriteReg32(se, a, CS35L43_DSP1RX6_INPUT, CS35L43_INPUT_SRC_VPMON);
+                err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_DSP_TX5);
+            } else {
+                err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
+            }
+
+            ULONG effTrim = (!haloOk && Hw->SpeakerEqMode == QCOMAUD_SPK_EQ_MODE_ACTIVE && Hw->TweeterGainTrimDb == 0U)
+                            ? 6U : Hw->TweeterGainTrimDb;
+            uint32_t ampGainReg = qcomaud_cs35l43_amp_gain_reg(ch, a, Hw->SpeakerEqMode, effTrim);
             err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), ampGainReg);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
-            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x30U, 0x20U);
+            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES,
+                                  0x30U | CS35L43_BLK_MON_ADCS_MASK,
+                                  0x20U | (haloOk ? CS35L43_BLK_MON_ADCS_MASK : 0U));
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
             err |= CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA0U);
@@ -3878,12 +4194,22 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
             err |= CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 1U);
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x01U, 0x01U);
+            if (haloOk) {
+                (void)CsWriteReg32(se, a, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_PLAY);
+            }
             SleepMs(4U);
             err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
-            QcomAudLogFmt("[CS35L43 bus%d @0x%02x] up gain=0x%x eq=%u err=0x%x\r\n",
-                          ch, a, ampGainReg, Hw->SpeakerEqMode, err);
+            uint32_t aSt = 0xFFU;
+            if (haloOk && Hw->AudioStateReg[idx] != 0U) {
+                (void)CsReadReg32(se, a, Hw->AudioStateReg[idx], &aSt);
+            }
+            QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] up halo=%u aSt=%u gain=0x%x eq=%u err=0x%x\r\n",
+                          kPrefixes[idx], ch, a, haloOk ? 1U : 0U, aSt, ampGainReg, Hw->SpeakerEqMode, err);
             if (err == 0U) upCount++;
         }
+    }
+    if (haloSc) {
+        ExFreePoolWithTag(haloSc, QCOM_AUDIO_TAG);
     }
     if (upCount > 0) Hw->AmpsPowered = TRUE;
     return (upCount > 0);
@@ -3904,9 +4230,14 @@ static VOID CsPowerDownPair(QCOM_AUD_HW *Hw) {
             volatile uint8_t *se = buses[ch];
             if (!se) continue;
             for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+                uint32_t idx = (uint32_t)(ch * 3 + (int)(a - 0x40U));
+                if (Hw->HaloDspActive[idx]) {
+                    (void)CsWriteReg32(se, a, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_PAUSE);
+                    SleepMs(2U);
+                }
                 (void)CsWriteReg32(se, a, CS35L43_AMP_CTRL, CS35L43_AMP_CTRL_MUTE);
                 SleepMs(4U);
-                (void)CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0U);
+                (void)CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U | CS35L43_BLK_MON_ADCS_MASK, 0U);
                 (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
                 (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
                 (void)CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA3U);

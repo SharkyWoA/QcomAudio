@@ -61,18 +61,20 @@ static double measure_sine_gain_db(double freq_hz) {
 }
 
 static void test_frequency_response(void) {
+    /* Expected gains = 7-stage official sheng dax-default.xml speaker_landscape + -2.16 dB pre-gain */
     struct { double hz; double expect_db; double tol_db; } pts[] = {
-        {    47.0,  -6.82, 0.25 },
-        {   141.0,  -0.22, 0.20 },
-        {   234.0,  -1.94, 0.20 },
-        {   469.0,  -4.64, 0.20 },
-        {   656.0,  -4.33, 0.20 },
-        {  1688.0,  -2.14, 0.20 },
-        {  4688.0,  -4.51, 0.20 },
-        {  7125.0,  -3.15, 0.20 },
-        {  9000.0,  -2.51, 0.25 },
-        { 11250.0,  -1.88, 0.25 },
-        { 13875.0,  -1.41, 0.25 },
+        {    47.0,  -4.27, 0.25 },
+        {   141.0,  -2.00, 0.20 },
+        {   234.0,  -2.66, 0.20 },
+        {   469.0,  -7.85, 0.20 },
+        {   656.0,  -6.74, 0.20 },
+        {  1688.0,  -1.16, 0.20 },
+        {  2250.0,  -0.16, 0.20 },
+        {  4688.0,  -4.57, 0.20 },
+        {  7125.0,  -6.82, 0.20 },
+        {  9000.0, -12.39, 0.25 },
+        { 11250.0, -11.03, 0.25 },
+        { 13875.0, -10.14, 0.25 },
     };
     for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
         double got = measure_sine_gain_db(pts[i].hz);
@@ -163,6 +165,13 @@ static void test_abi_and_validator(void) {
     QCOMAUD_SPK_EQ_BLOB b;
     qcomaud_spk_eq_init_pixelos_default(&b);
     assert(qcomaud_spk_eq_validate_blob(&b) == 1);
+    /* Verify official alignment defaults: 7 DAX stages, uniform +18.5 dB (0 trim), fabricated DSP OFF */
+    assert(b.num_stages == 7U);
+    assert(b.tweeter_trim_db == 0U);
+    assert(b.flags == QCOMAUD_SPK_EQ_FLAG_SOFTCLIP);
+    assert(qcomaud_spk_eq_get_loudness_level(b.flags) == 0U);
+    assert(qcomaud_spk_eq_get_vbass_level(b.flags) == 0U);
+    assert(qcomaud_spk_eq_get_wide_level(b.flags) == 0U);
 
     /* Bad magic / version / stage count / tweeter trim / pre-gain */
     QCOMAUD_SPK_EQ_BLOB bad = b; bad.magic = 0x12345678U;
