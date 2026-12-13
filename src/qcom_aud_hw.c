@@ -496,6 +496,28 @@ static ULONG QcomAudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
     return val;
 }
 
+static VOID QcomAudSaveEqBlobToReg(const QCOMAUD_SPK_EQ_BLOB *Blob);
+
+/* Strip all removed non-official DSP flags (Loudness / Virtual Bass / Wide) and
+ * legacy tweeter trim so upgrades from v1.8.0-v1.8.2-hotfix4 can never leave
+ * hidden effects stuck ON after the UI switches were removed. */
+static BOOLEAN QcomAudSanitizeEqBlob(QCOMAUD_SPK_EQ_BLOB *Blob) {
+    if (!Blob) {
+        return FALSE;
+    }
+    BOOLEAN changed = FALSE;
+    uint32_t cleanFlags = Blob->flags & QCOMAUD_SPK_EQ_FLAG_SOFTCLIP;
+    if (Blob->flags != cleanFlags) {
+        Blob->flags = cleanFlags;
+        changed = TRUE;
+    }
+    if (Blob->tweeter_trim_db != 0U) {
+        Blob->tweeter_trim_db = 0U;
+        changed = TRUE;
+    }
+    return changed;
+}
+
 static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
     UNICODE_STRING uk, uv;
     OBJECT_ATTRIBUTES oa;
@@ -512,6 +534,7 @@ static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
         return FALSE;
     }
     BOOLEAN ok = FALSE;
+    BOOLEAN needPersist = FALSE;
     RtlInitUnicodeString(&uv, L"SpeakerEqConfig");
     if (NT_SUCCESS(ZwQueryValueKey(hk, &uv, KeyValuePartialInformation, kvBuf, sizeof(kvBuf), &rlen))) {
         KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)kvBuf;
@@ -519,23 +542,29 @@ static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
             QCOMAUD_SPK_EQ_BLOB tmp;
             RtlCopyMemory(&tmp, kv->Data, sizeof(tmp));
             if (qcomaud_spk_eq_validate_blob(&tmp)) {
-                /* Auto-migrate untouched legacy v2.4.0 (-6dB 520Hz / trim=6) or v2.4.1/v2.4.2
-                 * (ViPER +2.8dB 125Hz / +1.5dB 10.5kHz / trim=3) default Preset 0 blobs to the
-                 * official sheng dax-default.xml speaker_landscape tuning (7 stages, DSP effects OFF). */
+                /* Auto-migrate untouched legacy v2.4.0 (-6dB 520Hz / trim=6), v2.4.1/v2.4.2
+                 * (ViPER +2.8dB 125Hz / +1.5dB 10.5kHz / trim=3), or removed non-official
+                 * built-in presets (IDs 1..6: Vocal/Rhythm/Cinema/Soft/Bypass/HiFiLoudness)
+                 * to the official sheng dax-default.xml speaker_landscape tuning. */
                 BOOLEAN isLegacyV240 = (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
-                    tmp.tweeter_trim_db == 6U &&
                     tmp.num_stages == 6U &&
                     tmp.meta[2].freq_hz == 520U &&
                     tmp.meta[2].gain_db_x10 == -60);
                 BOOLEAN isLegacyV241 = (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
-                    tmp.tweeter_trim_db == 3U &&
                     tmp.num_stages == 6U &&
                     tmp.meta[1].freq_hz == 125U &&
                     tmp.meta[1].gain_db_x10 == 28 &&
                     tmp.meta[5].freq_hz == 10500U &&
                     tmp.meta[5].gain_db_x10 == 15);
-                if (isLegacyV240 || isLegacyV241) {
+                BOOLEAN isRemovedPreset = (tmp.preset_id != QCOMAUD_EQ_PRESET_PIXELOS &&
+                    tmp.preset_id != QCOMAUD_EQ_PRESET_CUSTOM);
+                if (isLegacyV240 || isLegacyV241 || isRemovedPreset) {
                     qcomaud_spk_eq_init_pixelos_default(&tmp);
+                    needPersist = TRUE;
+                }
+                /* Always strip non-official DSP flags and tweeter trim, even for Custom EQ. */
+                if (QcomAudSanitizeEqBlob(&tmp)) {
+                    needPersist = TRUE;
                 }
                 *OutBlob = tmp;
                 ok = TRUE;
@@ -543,6 +572,9 @@ static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
         }
     }
     ZwClose(hk);
+    if (ok && needPersist) {
+        QcomAudSaveEqBlobToReg(OutBlob);
+    }
     return ok;
 }
 
@@ -6576,11 +6608,8 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     if (!QcomAudLoadEqBlobFromReg(&hw->EqCfg)) {
         qcomaud_spk_eq_init_pixelos_default(&hw->EqCfg);
         ULONG regMode = QcomAudReadRegDword(L"SpeakerEqMode", hw->EqCfg.mode);
-        ULONG regTrim = QcomAudReadRegDword(L"TweeterGainTrimDb", hw->EqCfg.tweeter_trim_db);
         hw->EqCfg.mode = (regMode != 0U) ? QCOMAUD_SPK_EQ_MODE_ACTIVE : QCOMAUD_SPK_EQ_MODE_BYPASS;
-        hw->EqCfg.tweeter_trim_db = (regTrim > QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB)
-                                  ? QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB
-                                  : regTrim;
+        hw->EqCfg.tweeter_trim_db = 0U;
     }
     hw->SpeakerEqMode     = hw->EqCfg.mode;
     hw->TweeterGainTrimDb = hw->EqCfg.tweeter_trim_db;
@@ -9111,7 +9140,10 @@ NTSTATUS QcomAudHwSetSpeakerEq(QCOM_AUD_HW *Hw, const QCOMAUD_SPK_EQ_BLOB *InBlo
 
     BOOLEAN persist = ((InBlob->flags & QCOMAUD_SPK_EQ_FLAG_PERSIST) != 0U) ? TRUE : FALSE;
     QCOMAUD_SPK_EQ_BLOB clean = *InBlob;
-    clean.flags &= ~QCOMAUD_SPK_EQ_FLAG_PERSIST;
+    (void)QcomAudSanitizeEqBlob(&clean);
+    if (clean.preset_id != QCOMAUD_EQ_PRESET_PIXELOS && clean.preset_id != QCOMAUD_EQ_PRESET_CUSTOM) {
+        clean.preset_id = QCOMAUD_EQ_PRESET_CUSTOM;
+    }
 
     ULONG prevMode = 0U, prevTrim = 0U;
     {
