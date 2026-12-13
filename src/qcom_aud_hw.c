@@ -309,6 +309,7 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_VBST_CTL_1          0x00003800U
 #define CS35L43_VBST_CTL_2          0x00003804U
 #define CS35L43_BST_IPK_CTL         0x00003808U
+#define CS35L43_BST_RSVD_1          0x00003850U
 #define CS35L43_ASP_ENABLES1        0x00004800U
 #define CS35L43_ASP_CONTROL2        0x00004808U
 #define CS35L43_ASP_CONTROL3        0x0000480CU
@@ -335,11 +336,13 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_MBOX_CMD_PREVENT_HIB 0x02000003U
 #define CS35L43_MBOX_CMD_AUDIO_PLAY  0x0B000001U
 #define CS35L43_MBOX_CMD_AUDIO_PAUSE 0x0B000002U
+#define CS35L43_MBOX_CMD_AUDIO_REINIT 0x0B000003U
 #define CS35L43_DSP1_CORE_SOFT_RST  0x02B80010U
 #define CS35L43_DSP1_CCM_CORE_CTRL  0x02BC1000U
 #define CS35L43_DSP1_MPU_BASE       0x02BC3000U
 #define CS35L43_DSP1_MPU_LOCK_CFG   0x02BC3140U
 #define CS35L43_HALO_CORE_EN        0x00000001U
+#define CS35L43_HALO_CORE_WAKE_EN   0x00000080U /* Reset default bit 7 preserved by Linux cs_dsp_halo_start_core */
 #define CS35L43_HALO_CORE_RESET     0x00000200U
 #define CS35L43_HALO_STATE_BOOT_DONE 2U
 #define CS35L43_ALG_ID_AUDIO_SYSTEM 0x0005F212U
@@ -3891,9 +3894,9 @@ static BOOLEAN CsBootHaloDspOneLocked(volatile uint8_t *se, uint8_t addr7, const
                                       const uint8_t *wmdrBuf, ULONG wmdrLen,
                                       QCOMAUD_HALO_SCRATCH *sc,
                                       uint32_t *outHaloStateReg, uint32_t *outAudioStateReg) {
-    /* 1. Force PLL clock during Halo preload, stop & soft-reset Halo core */
+    /* 1. Force PLL clock during Halo preload, stop & soft-reset Halo core (preserve bit 7 = 0x80 1:1 Linux cs35l43.c) */
     (void)CsUpdateBits32(se, addr7, CS35L43_REFCLK_INPUT, CS35L43_PLL_FORCE_EN_MASK, CS35L43_PLL_FORCE_EN_MASK);
-    uint32_t err = CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, 0U);
+    uint32_t err = CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_WAKE_EN);
     err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CORE_SOFT_RST, 1U);
     if (err != 0U) {
         QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo reset err=0x%x\r\n", prefix, addr7, err);
@@ -3999,11 +4002,12 @@ static BOOLEAN CsBootHaloDspOneLocked(volatile uint8_t *se, uint8_t addr7, const
         blkWritten++;
     }
 
-    /* 5. Configure Halo MPU + MEM_RDY + start core (1:1 cs_dsp_halo_start_core) */
+    /* 5. Configure Halo MPU + MEM_RDY + start core (1:1 cs_dsp_halo_start_core + cs35l43.c bit 7 = 0x80 preserved!) */
     err = CsHaloConfigureMpu(se, addr7);
     err |= CsWriteReg32(se, addr7, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
-    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_RESET | CS35L43_HALO_CORE_EN);
-    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_EN);
+    err |= CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL,
+                        CS35L43_HALO_CORE_RESET | CS35L43_HALO_CORE_WAKE_EN | CS35L43_HALO_CORE_EN);
+    err |= CsUpdateBits32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_RESET, 0U);
     if (err != 0U) {
         QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo start err=0x%x\r\n", prefix, addr7, err);
         return FALSE;
@@ -4019,12 +4023,15 @@ static BOOLEAN CsBootHaloDspOneLocked(volatile uint8_t *se, uint8_t addr7, const
     if (hState != CS35L43_HALO_STATE_BOOT_DONE) {
         QcomAudLogFmt("[CS35L43 %s @0x%02x] Halo boot timeout (HALO_STATE=0x%x reg=0x%08x)\r\n",
                       prefix, addr7, hState, haloStateReg);
-        (void)CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, 0U);
+        (void)CsWriteReg32(se, addr7, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_WAKE_EN);
         return FALSE;
     }
 
-    /* Keep Halo awake (prevent hibernation) & restore normal PLL gating */
+    /* Keep Halo awake (prevent hibernation), reinit audio params per .bin requires_reinit=true, restore PLL gating */
     (void)CsWriteReg32(se, addr7, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_PREVENT_HIB);
+    SleepMs(2U);
+    (void)CsWriteReg32(se, addr7, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_REINIT);
+    SleepMs(2U);
     (void)CsUpdateBits32(se, addr7, CS35L43_REFCLK_INPUT, CS35L43_PLL_FORCE_EN_MASK, 0U);
     *outHaloStateReg  = haloStateReg;
     *outAudioStateReg = audioStateReg;
@@ -4095,6 +4102,7 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                 (void)CsUpdateBits32(se, a, CS35L43_ERROR_RELEASE, CS35L43_ERR_RLS_MASK, 0U);
             }
             err |= CsWriteReg32(se, a, CS35L43_TST_DAC_MSM_CFG, 0x11330000U);
+            err |= CsWriteReg32(se, a, CS35L43_BST_RSVD_1, 0x50000802U);
             err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, CS35L43_AMP_CTRL_MUTE);
             err |= CsUpdateBits32(se, a, CS35L43_ALIVE_DCIN_WD, 0x03U, 0x03U);
             err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x04U << 24);
@@ -4103,31 +4111,34 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             /* Match mainline sheng.dts: Class-H default (LIM_EN=0) + 4000 mA BST_IPK */
             err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0U);
             err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, CS35L43_BST_IPK_MAINLINE);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x07U, 0U);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 0U);
-            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 1U << 4);
-            err |= CsUpdateBits32(se, a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1FU, 0x03U);
-            err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, 71U | (115U << 12));
+
+            /* Check if Halo DSP is already booted & healthy BEFORE touching PLL (avoid PLL glitch under running DSP) */
+            BOOLEAN haloOk = FALSE;
+            if (Hw->HaloDspActive[idx] && Hw->HaloStateReg[idx] != 0U) {
+                uint32_t ccm = 0U, hs = 0U;
+                if (CsReadReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, &ccm) == 0U &&
+                    (ccm & (CS35L43_HALO_CORE_EN | CS35L43_HALO_CORE_WAKE_EN)) == (CS35L43_HALO_CORE_EN | CS35L43_HALO_CORE_WAKE_EN) &&
+                    CsReadReg32(se, a, Hw->HaloStateReg[idx], &hs) == 0U &&
+                    hs == CS35L43_HALO_STATE_BOOT_DONE) {
+                    haloOk = TRUE;
+                }
+            }
+            if (!haloOk) {
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x07U, 0U);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 0U);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 1U << 4);
+                err |= CsUpdateBits32(se, a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1FU, 0x03U);
+                err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, 71U | (115U << 12));
+            }
             err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL2, (16U << 24) | (16U << 16) | (2U << 8));
             err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL3, 0x03U);
             err |= CsUpdateBits32(se, a, CS35L43_ASP_FRAME_CTRL5, 0x3FU, (ch == 0) ? 0U : 1U);
             err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
 
-            /* Check if Halo DSP is already booted & healthy on this amp; otherwise load official .wmfw + .bin */
-            BOOLEAN haloOk = FALSE;
-            if (Hw->HaloDspActive[idx] && Hw->HaloStateReg[idx] != 0U) {
-                uint32_t ccm = 0U, hs = 0U;
-                if (CsReadReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, &ccm) == 0U &&
-                    (ccm & CS35L43_HALO_CORE_EN) != 0U &&
-                    CsReadReg32(se, a, Hw->HaloStateReg[idx], &hs) == 0U &&
-                    hs == CS35L43_HALO_STATE_BOOT_DONE) {
-                    haloOk = TRUE;
-                }
-            }
             if (!haloOk) {
                 if (!wmfwTried) {
                     wmfwTried = TRUE;
@@ -4187,6 +4198,11 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES,
                                   0x30U | CS35L43_BLK_MON_ADCS_MASK,
                                   0x20U | (haloOk ? CS35L43_BLK_MON_ADCS_MASK : 0U));
+            /* 1:1 Linux DAPM order: DSP1 POST_PMU (MBOX_CMD_AUDIO_PLAY) BEFORE Main AMP POST_PMU (pup_patch + GLOBAL_EN + AMP_EN) */
+            if (haloOk) {
+                (void)CsWriteReg32(se, a, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_PLAY);
+                SleepMs(3U);
+            }
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
             err |= CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA0U);
@@ -4194,15 +4210,32 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
             err |= CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 1U);
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x01U, 0x01U);
-            if (haloOk) {
-                (void)CsWriteReg32(se, a, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_PLAY);
-            }
             SleepMs(4U);
-            err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
+
             uint32_t aSt = 0xFFU;
             if (haloOk && Hw->AudioStateReg[idx] != 0U) {
                 (void)CsReadReg32(se, a, Hw->AudioStateReg[idx], &aSt);
+                if (aSt != 1U && aSt != 2U && aSt != 6U && aSt != 7U) {
+                    /* Retry AUDIO_PLAY once after GLOBAL_ENABLES=1 in case DSP waited for BCLK/GLOBAL_EN */
+                    (void)CsWriteReg32(se, a, CS35L43_DSP_VIRTUAL1_MBOX_1, CS35L43_MBOX_CMD_AUDIO_PLAY);
+                    SleepMs(4U);
+                    (void)CsReadReg32(se, a, Hw->AudioStateReg[idx], &aSt);
+                }
+                if (aSt != 1U && aSt != 2U && aSt != 6U && aSt != 7U) {
+                    /* Safety guard: NEVER leave speakers silent if Halo DSP did not enter WAITING/RUNNING! */
+                    uint32_t ccmV = 0U, clkOk = 0U, lastCmd = 0U, aErr = 0U;
+                    (void)CsReadReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, &ccmV);
+                    (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] - 4U, &clkOk);
+                    (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] + 4U, &lastCmd);
+                    (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] + 20U, &aErr);
+                    QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] Halo PLAY failed (aSt=%u ccm=0x%x clkOk=%u cmd=0x%x aErr=0x%x) -> ASP bypass fallback\r\n",
+                                  kPrefixes[idx], ch, a, aSt, ccmV, clkOk, lastCmd, aErr);
+                    haloOk = FALSE;
+                    Hw->HaloDspActive[idx] = FALSE;
+                    err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
+                }
             }
+            err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
             QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] up halo=%u aSt=%u gain=0x%x eq=%u err=0x%x\r\n",
                           kPrefixes[idx], ch, a, haloOk ? 1U : 0U, aSt, ampGainReg, Hw->SpeakerEqMode, err);
             if (err == 0U) upCount++;
