@@ -62,17 +62,17 @@ static double measure_sine_gain_db(double freq_hz) {
 
 static void test_frequency_response(void) {
     struct { double hz; double expect_db; double tol_db; } pts[] = {
-        {    47.0,  -8.86, 0.25 },
-        {   141.0,  -0.39, 0.20 },
-        {   234.0,  -0.83, 0.20 },
-        {   469.0,  -6.50, 0.20 },
-        {   656.0,  -5.75, 0.20 },
-        {  1688.0,  -2.02, 0.20 },
-        {  4688.0,  -4.96, 0.20 },
-        {  7125.0,  -7.30, 0.20 },
-        {  9000.0, -10.74, 0.25 },
-        { 11250.0,  -9.49, 0.25 },
-        { 13875.0,  -8.18, 0.25 },
+        {    47.0,  -6.82, 0.25 },
+        {   141.0,  -0.22, 0.20 },
+        {   234.0,  -1.94, 0.20 },
+        {   469.0,  -4.64, 0.20 },
+        {   656.0,  -4.33, 0.20 },
+        {  1688.0,  -2.14, 0.20 },
+        {  4688.0,  -4.51, 0.20 },
+        {  7125.0,  -3.15, 0.20 },
+        {  9000.0,  -2.51, 0.25 },
+        { 11250.0,  -1.88, 0.25 },
+        { 13875.0,  -1.41, 0.25 },
     };
     for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
         double got = measure_sine_gain_db(pts[i].hz);
@@ -255,11 +255,11 @@ static void test_dynamic_loudness_vbass_and_soundstage(void) {
     printf("  Loudness 108Hz: quiet=%+.2f dB, mid=%+.2f dB, max=%+.2f dB\n", bass_quiet, bass_mid, bass_loud);
     printf("  Loudness 580Hz: quiet=%+.2f dB, max=%+.2f dB | 12kHz: quiet=%+.2f dB, max=%+.2f dB\n",
            mid_quiet, mid_loud, air_quiet, air_loud);
-    assert(bass_quiet > 5.0 && bass_quiet < 7.0);
-    assert(bass_mid > 3.0 && bass_mid < bass_quiet - 1.0);
+    assert(bass_quiet > 3.5 && bass_quiet < 5.5);
+    assert(bass_mid > 2.0 && bass_mid < bass_quiet - 0.8);
     assert(bass_loud > -0.2 && bass_loud < 1.0);
-    assert(mid_loud < -1.5 && mid_loud < mid_quiet - 1.2);
-    assert(air_quiet > 1.2 && air_loud < 0.4);
+    assert(mid_loud < -0.5 && mid_loud < mid_quiet - 0.6);
+    assert(air_quiet > 1.0 && air_loud < 0.4);
 
     /* 2. Psychoacoustic Virtual Bass: pure 65 Hz input must synthesize 130 Hz (2nd harmonic) with ~0 DC */
     flat.flags = QCOMAUD_SPK_EQ_FLAG_SOFTCLIP | QCOMAUD_SPK_EQ_FLAG_VBASS | QCOMAUD_SPK_EQ_PACK_VBASS(8U);

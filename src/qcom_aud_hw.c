@@ -484,6 +484,14 @@ static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
             QCOMAUD_SPK_EQ_BLOB tmp;
             RtlCopyMemory(&tmp, kv->Data, sizeof(tmp));
             if (qcomaud_spk_eq_validate_blob(&tmp)) {
+                /* Auto-migrate untouched legacy v2.4.0 default blob (-6dB tweeter / -6dB 520Hz) to v2.4.1 tuning */
+                if (tmp.preset_id == QCOMAUD_EQ_PRESET_PIXELOS &&
+                    tmp.tweeter_trim_db == 6U &&
+                    tmp.num_stages == 6U &&
+                    tmp.meta[2].freq_hz == 520U &&
+                    tmp.meta[2].gain_db_x10 == -60) {
+                    qcomaud_spk_eq_init_pixelos_default(&tmp);
+                }
                 *OutBlob = tmp;
                 ok = TRUE;
             }

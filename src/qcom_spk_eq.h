@@ -69,9 +69,9 @@ extern "C" {
 
 #define QCOMAUD_SPK_EQ_DEFAULT_ENHANCE_FLAGS ( \
     QCOMAUD_SPK_EQ_FLAG_SOFTCLIP | \
-    QCOMAUD_SPK_EQ_FLAG_LOUDNESS | QCOMAUD_SPK_EQ_PACK_LOUDNESS(7U) | \
+    QCOMAUD_SPK_EQ_FLAG_LOUDNESS | QCOMAUD_SPK_EQ_PACK_LOUDNESS(6U) | \
     QCOMAUD_SPK_EQ_FLAG_VBASS    | QCOMAUD_SPK_EQ_PACK_VBASS(5U)    | \
-    QCOMAUD_SPK_EQ_FLAG_WIDE     | QCOMAUD_SPK_EQ_PACK_WIDE(4U) )
+    QCOMAUD_SPK_EQ_FLAG_WIDE     | QCOMAUD_SPK_EQ_PACK_WIDE(5U) )
 
 /* Filter metadata types (for UI readback; DSP runs exact Q5.27 biquad coeffs) */
 #define QCOMAUD_EQ_FILTER_BYPASS                0U
@@ -93,11 +93,11 @@ extern "C" {
 
 /* CS35L43 AMP_GAIN (0x6C04): AMP_GAIN_ZC (bit 10) | AMP_GAIN_PCM (bits 9:5, 0.5 + N*1.0 dB) */
 #define QCOMAUD_CS35L43_WOOFER_GAIN_PCM         18U /* +18.5 dB (sheng stock Amp_18p5) */
-#define QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB  6U /* -6.0 dB -> +12.5 dB on TLH/BLH */
+#define QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB  3U /* -3.0 dB -> +15.5 dB on TLH/BLH (open highs without harshness) */
 #define QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB     18U
 
-/* Default pre-gain = -1.25 dB (round(10^(-1.25/20) * 32768) = 28376) */
-#define QCOMAUD_SPK_EQ_PREGAIN_Q15              28376U
+/* Default pre-gain = -2.70 dB (round(10^(-2.70/20) * 32768) = 24026) */
+#define QCOMAUD_SPK_EQ_PREGAIN_Q15              24026U
 
 /* IOCTL codes for \\.\WinShengAudioEq (FILE_DEVICE_UNKNOWN = 0x22, METHOD_BUFFERED = 0) */
 #define IOCTL_WINSHENG_AUD_GET_EQ               0x00222004U
@@ -162,14 +162,14 @@ typedef struct _QCOMAUD_SPK_EQ_STATE {
     int64_t env_q16;
 } QCOMAUD_SPK_EQ_STATE;
 
-/* Default 6-stage PixelOS sheng speaker_landscape Q5.27 coefficients */
+/* Default 6-stage sheng speaker_landscape Q5.27 coefficients (balanced Hi-Fi / ViPER clarity) */
 static const QCOMAUD_BIQUAD_Q27 g_QcomAudPixelOsStages[6] = {
-    {  133350915, -266701830,  133350915,  266696232, -132489700 }, /* HP 70 Hz Q=0.71 */
-    {  134640440, -265088322,  130529890,  265088322, -130952602 }, /* PK 190 Hz +2.0 dB Q=0.90 */
-    {  131416373, -256607756,  125786994,  256607756, -122985639 }, /* PK 520 Hz -6.0 dB Q=1.10 */
-    {  127861056, -179332817,   89742534,  179332817,  -83385862 }, /* PK 4600 Hz -2.5 dB Q=1.40 */
-    {  117117033,  -72820521,   73172160,   72820521,  -56071465 }, /* PK 9000 Hz -5.0 dB Q=1.50 */
-    {   84724778,  -40498651,   20197376,  112864575,  -43070350 }  /* HS 7800 Hz -6.0 dB Q=0.75 */
+    {  133538944, -267077889,  133538944,  267074428, -132863622 }, /* HP 55 Hz Q=0.71 */
+    {  134632557, -266218707,  131621791,  266218707, -132036621 }, /* PK 125 Hz +2.8 dB Q=0.85 */
+    {  133153670, -259019339,  126466878,  259019339, -125402820 }, /* PK 520 Hz -2.4 dB Q=1.15 */
+    {  136910712, -226009513,  100729753,  226009513, -103422737 }, /* PK 2400 Hz +1.4 dB Q=1.10 */
+    {  129036806, -179703821,   93089333,  179703821,  -87908411 }, /* PK 4800 Hz -2.2 dB Q=1.60 */
+    {  147819706,  -42386536,   31595444,   24797124,  -27608010 }  /* HS 10500 Hz +1.5 dB Q=0.75 */
 };
 
 /* Fixed-frequency Q5.27 auxiliary biquads (48 kHz, Jury-verified unconditionally stable) */
@@ -181,15 +181,15 @@ static const QCOMAUD_BIQUAD_Q27 g_QcomAudVbassHrmBpf = {   1400434,          0, 
 static const QCOMAUD_BIQUAD_Q27 g_QcomAudWideSideHpf = { 131026217, -262052434,  131026217,  261976535, -127910605 }; /* HPF 260 Hz Q=0.71 */
 
 static const QCOMAUD_EQ_BAND_META g_QcomAudPixelOsMeta[QCOMAUD_SPK_EQ_MAX_STAGES] = {
-    { QCOMAUD_EQ_FILTER_HIGHPASS,  1U,    70U,    0,  71U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   190U,   20,  90U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   520U,  -60, 110U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  4600U,  -25, 140U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  9000U,  -50, 150U },
-    { QCOMAUD_EQ_FILTER_HIGHSHELF, 1U,  7800U,  -60,  75U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   0U,   120U,    0, 100U },
+    { QCOMAUD_EQ_FILTER_HIGHPASS,  1U,    55U,    0,  71U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   125U,   28,  85U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,   520U,  -24, 115U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  2400U,   14, 110U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   1U,  4800U,  -22, 160U },
+    { QCOMAUD_EQ_FILTER_HIGHSHELF, 1U, 10500U,   15,  75U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   0U,   250U,    0, 100U },
     { QCOMAUD_EQ_FILTER_PEAKING,   0U,  1000U,    0, 100U },
-    { QCOMAUD_EQ_FILTER_PEAKING,   0U,  2500U,    0, 100U },
+    { QCOMAUD_EQ_FILTER_PEAKING,   0U,  8000U,    0, 100U },
     { QCOMAUD_EQ_FILTER_PEAKING,   0U, 14000U,    0, 100U }
 };
 
@@ -447,19 +447,19 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
     int32_t tgt_wide_q12 = 0;
 
     if (ld_lvl > 0U) {
-        /* Low bass bloom: up to +1.45x (+7.8 dB) at quiet vol, tapering with volume */
-        tgt_low_q12 = (int32_t)(((int64_t)5939LL * (int64_t)comp_q12 * (int64_t)ld_lvl) / 40960LL);
-        /* Upper-mid 580 Hz boxiness scoop: -0.08 at quiet -> -0.31 (-3.2 dB) at high SPL */
+        /* Low bass bloom: up to +0.95x (+5.8 dB) at quiet vol, tapering cleanly with volume */
+        tgt_low_q12 = (int32_t)(((int64_t)3891LL * (int64_t)comp_q12 * (int64_t)ld_lvl) / 40960LL);
+        /* Gentle 580 Hz high-SPL anti-boxiness trim: -0.03 at quiet -> -0.14 (-1.3 dB) at max SPL */
         int64_t high_spl_q12 = 4096LL - (int64_t)comp_q12;
-        int64_t mid_cut_q12  = 328LL + (high_spl_q12 * 942LL) / 4096LL; /* 328..1270 */
+        int64_t mid_cut_q12  = 123LL + (high_spl_q12 * 450LL) / 4096LL; /* 123..573 */
         tgt_mid_q12 = -(int32_t)((mid_cut_q12 * (int64_t)ld_lvl) / 10LL);
-        /* Air sparkle (>7.5 kHz): up to +0.41x (+3.0 dB) at quiet vol, 0 at max vol */
-        tgt_air_q12 = (int32_t)(((int64_t)1679LL * (int64_t)comp_q12 * (int64_t)ld_lvl) / 40960LL);
+        /* Air sparkle (>7.5 kHz): up to +0.38x (+2.8 dB) at quiet vol, 0 at max vol */
+        tgt_air_q12 = (int32_t)(((int64_t)1556LL * (int64_t)comp_q12 * (int64_t)ld_lvl) / 40960LL);
     }
     if (vb_lvl > 0U) {
-        /* Virtual Bass wet mix (Q12): stronger at low/mid volume, gently eases -40% at max vol */
+        /* Virtual Bass wet mix (Q12): tight natural bass punch, gently eases -40% at max vol */
         int64_t vb_taper_q12 = 2458LL + ((int64_t)comp_q12 * 1638LL) / 4096LL; /* 0.60..1.00 */
-        tgt_vb_q12 = (int32_t)((3686LL * vb_taper_q12 * (int64_t)vb_lvl) / 40960LL); /* up to ~0.90x */
+        tgt_vb_q12 = (int32_t)((2867LL * vb_taper_q12 * (int64_t)vb_lvl) / 40960LL); /* up to ~0.70x */
     }
     if (wide_lvl > 0U) {
         /* Landscape M/S soundstage width (>260 Hz): 0..0.42 (Q12: 0..1720) */
@@ -522,10 +522,9 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
                 int64_t sub_q16 = qcomaud_biquad_step(&g_QcomAudVbassSubBpf, mono, &st->vb_sub_z1, &st->vb_sub_z2);
                 int64_t s = qcomaud_rshift_round(sub_q16, 16U); /* signed PCM scale */
                 int64_t abs_s = (s < 0) ? -s : s;
-                /* Warm 2nd-harmonic (even) + subtle 3rd-harmonic (odd) nonlinear shaper */
-                int64_t h2 = (abs_s * abs_s) / (abs_s + 6144LL);
-                int64_t h3 = (s * 4096LL) / (abs_s + 6144LL);
-                int64_t raw_h_q16 = (h2 + (h3 / 2LL)) * 65536LL;
+                /* Clean warm 2nd-harmonic (even-order) shaper — zero harsh odd-harmonic fuzz */
+                int64_t h2 = (abs_s * abs_s) / (abs_s + 8192LL);
+                int64_t raw_h_q16 = h2 * 65536LL;
                 /* Clean bandpass strips DC offset from h2 and harsh upper overtones > 280 Hz */
                 int64_t harm_q16 = qcomaud_biquad_step(&g_QcomAudVbassHrmBpf, raw_h_q16, &st->vb_harm_z1, &st->vb_harm_z2);
                 int64_t add_vb = qcomaud_rshift_round(harm_q16 * (int64_t)g_vb, 12U);
