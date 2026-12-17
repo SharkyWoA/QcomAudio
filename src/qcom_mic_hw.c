@@ -344,6 +344,22 @@ static int mic_wcd9380_io_init(QCOM_MIC_CTX *m) {
     rc |= qcom_mic_swr_update(m, dev, WCD938X_TX_COM_NEW_INT_TXFE_ICTRL_STG2CASC_ULP, 0xFFU, 0x14U);
     rc |= qcom_mic_swr_update(m, dev, WCD938X_TX_COM_NEW_INT_TXFE_ICTRL_STG2MAIN_ULP, 0x1FU, 0x08U);
 
+    /* Complete Linux wcd938x_io_init(): TX request feedback, MICB noise-filter
+     * resistors, TX 3/4 test block and HPH surge protection.  The original
+     * implementation stopped after the TXFE ULP writes, leaving microphone
+     * bias/TX noise filtering unconfigured. */
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_TX_REQ_FB_CTL_0, 0xFFU, 0x55U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_TX_REQ_FB_CTL_1, 0xFFU, 0x44U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_TX_REQ_FB_CTL_2, 0xFFU, 0x11U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_TX_REQ_FB_CTL_3, 0xFFU, 0x00U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_TX_REQ_FB_CTL_4, 0xFFU, 0x00U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_MICB1_TEST_CTL_1, 0xE0U, 0xE0U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_MICB2_TEST_CTL_1, 0xE0U, 0xE0U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_MICB3_TEST_CTL_1, 0xE0U, 0xE0U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_MICB4_TEST_CTL_1, 0xE0U, 0xE0U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_TX_3_4_TEST_BLK_EN2, 0x01U, 0x00U);
+    rc |= qcom_mic_swr_update(m, dev, WCD938X_HPH_SURGE_HPHLR_SURGE_EN, 0xC0U, 0xC0U);
+
     /* Program MICBIAS1..4 voltage = 2750 mV (sheng.dts: 0x29f630 uV -> vout_ctl = 35 = 0x23) */
     uint8_t vout = qcom_wcd_micb_vout(2750U) & 0x3FU;
     rc |= qcom_mic_swr_update(m, dev, WCD938X_ANA_MICB1, 0x3FU, vout);
@@ -353,39 +369,46 @@ static int mic_wcd9380_io_init(QCOM_MIC_CTX *m) {
     return rc;
 }
 
-/* ---- SoundWire Bank Switch Helper (Master + Slave DP1/DP2 <-> Master DIN Port 2) ---- */
+/* ---- SoundWire Bank Switch Helper (Master DIN DP3/DP4 + Slave DP1/DP2) ---- */
 static int mic_swr_configure_ports_and_switch(QCOM_MIC_CTX *m, uint8_t enable) {
     uint8_t dev = m->wcd_dev_num;
     uint8_t next_bank = (uint8_t)(m->cur_bank ^ 1U);
 
     /*
-     * Exact sheng.dts + HiFi.conf Mic3 port configuration:
-     *   Master DIN Port 2 (pconfig[2]): si=1 (sample_interval=2), off1=0, off2=0, lane_ctrl=2, hctrl=0xF0, bps=1
-     *   WCD9380 Slave TX Port 1 (WCD938X_ADC_1_2_PORT): ch_mask = 0x01 (ADC1 = AMIC1 Right)
-     *   WCD9380 Slave TX Port 2 (WCD938X_ADC_3_4_PORT): ch_mask = 0x03 (ADC3+ADC4 = AMIC5 Left, per HiFi.conf!)
-     *   Master DIN Port 2 active ch_mask = 0x03 (enable ? 0x03 : 0x00)
+     * Stock sheng Android mixer_paths_kalama_mtp.xml:
+     *   main mic  AMIC1/ADC1 -> ADC1 ChMap SWRM_TX2_CH1, TX SMIC MUX SWR_MIC4
+     *   top  mic  AMIC5/ADC4 -> ADC4 ChMap SWRM_TX3_CH2, TX SMIC MUX SWR_MIC9
+     * WCD938x slave ports: port1 = ADC1/2, port2 = ADC3/4.
+     * HyperOS logical SWRM_TX2/TX3 map to physical master DIN ports 3/4, so
+     * master port 3 receives ADC1 on channel 1 and port 4 receives ADC4 on channel 2.
      */
-    const uint32_t m_port = 2U;
-    const uint8_t  si     = 1U;
-    const uint8_t  off1   = 0U;
-    const uint8_t  off2   = 0U;
-    const uint8_t  lane   = 2U;
+    const uint8_t  si   = 1U;
+    const uint8_t  off1 = 0U;
+    const uint8_t  off2 = 0U;
 
     /* 1. Prepare next bank frame shape on master (qcom_swrm_pre_bank_switch) */
     mic_upd32(m, QMIC_REG_SWR_TX, SWRM_MCP_FRAME_CTRL_BANK_ADDR(next_bank), 0xFFU, SWRM_FRAME_50X16);
 
-    /* 2. Master DIN Port 2 params on next_bank (qcom_swrm_port_params / transport_params / port_enable) */
-    mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_BLOCK_CTRL_1(m_port), 0U /* bps - 1 = 0 */);
-    uint32_t pctrl = ((uint32_t)off1 << 8) | ((uint32_t)off2 << 16) | (uint32_t)si;
-    if (enable) pctrl |= (0x03U << 24);
-    mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_CTRL_BANK(m_port, next_bank), pctrl);
-    mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_CTRL_2_BANK(m_port, next_bank), lane);
-    mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_HCTRL_BANK(m_port, next_bank), 0xF0U /* (hstop=0xF << 4) | hstart=0 */);
+    /* 2. Master DIN Port 3 (ADC1 channel 1, lane 1) and Port 4 (ADC4 channel 2, lane 2) */
+    static const struct { uint8_t port; uint8_t ch_mask; uint8_t lane; } kMasterPorts[2] = {
+        { 3U, 0x01U, 1U },
+        { 4U, 0x02U, 2U },
+    };
+    for (uint32_t i = 0; i < 2U; i++) {
+        uint8_t mp = kMasterPorts[i].port;
+        uint8_t cm = enable ? kMasterPorts[i].ch_mask : 0x00U;
+        mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_BLOCK_CTRL_1(mp), 0U /* bps - 1 = 0 */);
+        uint32_t pctrl = ((uint32_t)off1 << 8) | ((uint32_t)off2 << 16) | (uint32_t)si;
+        if (enable) pctrl |= ((uint32_t)cm << 24);
+        mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_CTRL_BANK(mp, next_bank), pctrl);
+        mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_CTRL_2_BANK(mp, next_bank), kMasterPorts[i].lane);
+        mic_wr32(m, QMIC_REG_SWR_TX, SWRM_DPn_PORT_HCTRL_BANK(mp, next_bank), 0xF0U);
+    }
 
-    /* 3. Slave TX Port 1 (ADC1/2, ch_mask=0x1) & Port 2 (ADC3/4, ch_mask=0x3) on next_bank */
-    static const struct { uint8_t port; uint8_t ch_mask; } kSlavePorts[2] = {
-        { 1U /* WCD938X_ADC_1_2_PORT */, 0x01U },
-        { 2U /* WCD938X_ADC_3_4_PORT */, 0x03U },
+    /* 3. WCD938x Slave TX Port 1 (ADC1 channel 1, lane 1) and Port 2 (ADC4 channel 2, lane 2) */
+    static const struct { uint8_t port; uint8_t ch_mask; uint8_t lane; } kSlavePorts[2] = {
+        { 1U /* WCD938X_ADC_1_2_PORT */, 0x01U, 1U },
+        { 2U /* WCD938X_ADC_3_4_PORT */, 0x02U, 2U },
     };
     for (uint32_t i = 0; i < 2U; i++) {
         uint8_t sp = kSlavePorts[i].port;
@@ -397,7 +420,7 @@ static int mic_swr_configure_ports_and_switch(QCOM_MIC_CTX *m, uint8_t enable) {
         (void)qcom_mic_swr_write(m, dev, SDW_DPN_OFFSETCTRL1(sp, next_bank), off1);
         (void)qcom_mic_swr_write(m, dev, SDW_DPN_OFFSETCTRL2(sp, next_bank), off2);
         (void)qcom_mic_swr_write(m, dev, SDW_DPN_HCTRL(sp, next_bank), 0x0FU /* (hstart=0 << 4) | hstop=0xF */);
-        (void)qcom_mic_swr_write(m, dev, SDW_DPN_LANECTRL(sp, next_bank), lane);
+        (void)qcom_mic_swr_write(m, dev, SDW_DPN_LANECTRL(sp, next_bank), kSlavePorts[i].lane);
         (void)qcom_mic_swr_write(m, dev, SDW_DPN_CHANNELEN(sp, next_bank), cm);
     }
 
@@ -439,27 +462,35 @@ int qcom_mic_hw_start(QCOM_MIC_CTX *m) {
     /* 1. Enable WCD9380 TX analog/SC/digital clocks & MICBIAS1 (AMIC1) + MICBIAS4 (AMIC5) (wcd938x.c:1379-1391) */
     (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_ANA_CLK_CTL, 0x18U, 0x18U);    /* BIT(3)=ANA_TX_CLK | BIT(4)=ANA_TX_DIV2 */
     (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_ANA_TX_CLK_CTL, 0x01U, 0x01U); /* BIT(0)=TX_SC_CLK_EN */
+    /* SM8550 vendor wcd938x_enable_micbias() also sets TEST_CTL_2 bit 0
+     * for MICBIAS1..4.  The previous QcomAudio path only wrote TEST_CTL_1,
+     * so the MICBIAS noise filter/test controls were left at their reset
+     * value and could inject hum into both microphone channels. */
+    (void)qcom_mic_swr_update(m, dev, WCD938X_MICB1_TEST_CTL_2, 0x01U, 0x01U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_MICB2_TEST_CTL_2, 0x01U, 0x01U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_MICB3_TEST_CTL_2, 0x01U, 0x01U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_MICB4_TEST_CTL_2, 0x01U, 0x01U);
     (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_MICB1, 0xC0U, 0x40U);
     (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_MICB4, 0xC0U, 0x40U);
     mic_delay_ms(m, 5U);
 
-    /* 2. WCD9380 ADC1 (AMIC1 Right) & ADC4 (AMIC5 Left) — per sheng HiFi.conf Mic3:
-     *    ADC3 Switch=1 is ONLY set in SoundWire port ch_mask (0x03) so ADC4 stays on slot 1 (SWR_MIC1);
-     *    ADC3_MIXER is OFF so TXD2 (ADC3) MUST remain powered OFF (mode=0, clk=0) to avoid clashing with ADC1 on slot 0!
+    /* 2. WCD9380 ADC1 (AMIC1 main) & ADC4 (AMIC5 top), matching stock sheng Android audio:
+     *    ADC1 -> slave port1 channel1 (master DIN port3 channel1, SWR_MIC4)
+     *    ADC4 -> slave port2 channel2 (master DIN port4 channel2, SWR_MIC9)
      */
     /* WCD938X_TX_NEW_AMIC_MUX_CFG: ADC4 MUX (bit 5) = 0 (INP5 = AMIC5) */
     (void)qcom_mic_swr_update(m, dev, WCD938X_TX_NEW_AMIC_MUX_CFG, (1U << 5), 0x00U);
     /* FS_RATE_4P8 = 1 (bit 1), NO_NOTCH = 0 (bit 0) */
     (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_REQ_CTL, 0x03U, 0x02U);
-    /* Analog PGA gain: +12 dB (reg val 4, 3 dB/step -> +12 dB clean voice level) */
-    (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH1, 0x1FU, 4U);
-    (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH4, 0x1FU, 4U);
+    /* Analog PGA gain: ADC1/ADC4 Volume = 5 on sheng. */
+    (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH1, 0x1FU, 5U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH4, 0x1FU, 5U);
     /* Init HPF on ADC1 (CH2 bit 6) & ADC4 (CH4 bit 5) */
     (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH2, (1U << 6), (1U << 6));
     (void)qcom_mic_swr_update(m, dev, WCD938X_ANA_TX_CH4, (1U << 5), (1U << 5));
     /* ADC mode = NORMAL (0x03) on TXD0 (ADC1) & TXD3 (ADC4) ONLY; TXD1 & TXD2 OFF (0x0) */
-    (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1, 0xFFU, 0x03U);
-    (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3, 0xFFU, 0x30U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_TX_ANA_MODE_0_1, 0xFFU, 0x01U);
+    (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_TX_ANA_MODE_2_3, 0xFFU, 0x10U);
     /* Enable digital TX clocks for TXD0 (bit 4) & TXD3 (bit 7) ONLY (0x90) */
     (void)qcom_mic_swr_update(m, dev, WCD938X_DIGITAL_CDC_DIG_CLK_CTL, 0xF0U, 0x90U);
     /* SWR TX clock rate = 9.6 MHz in both banks (0x00) */
@@ -469,14 +500,15 @@ int qcom_mic_hw_start(QCOM_MIC_CTX *m) {
     int rc = mic_swr_configure_ports_and_switch(m, 1U);
     if (rc != 0) return rc;
 
-    /* 4. LPASS TX Macro (0x06AE0000) Decimator 0 & 1 (sheng HiFi.conf Mic3 Stereo):
-     *    DEC0 (Left)  <- SWR_MIC1 (ADC4 / AMIC5): CFG1=1 (SWR_MIC), CFG0=2 (SWR_MIC1)
-     *    DEC1 (Right) <- SWR_MIC0 (ADC1 / AMIC1): CFG1=1 (SWR_MIC), CFG0=1 (SWR_MIC0)
+    /* 4. LPASS TX Macro (0x06AE0000) Decimator 0 & 1:
+     *    DEC0 (channel 0) <- SWR_MIC4 (master port3 ch1 = ADC1 / AMIC1 main mic)
+     *    DEC1 (channel 1) <- SWR_MIC9 (master port4 ch2 = ADC4 / AMIC5 top mic)
+     *    CFG1=1 selects SWR_MIC; CFG0 is the SWR_MICn input index (SWR_MIC4=5, SWR_MIC9=10).
      */
     mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG1(0U), 0x03U, 0x01U);
-    mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG0(0U), 0x0FU, 0x02U);
+    mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG0(0U), 0x0FU, 0x05U);
     mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG1(1U), 0x03U, 0x01U);
-    mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG0(1U), 0x0FU, 0x01U);
+    mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG0(1U), 0x0FU, 0x0AU);
 
     /* Configure DEC0 & DEC1: AMIC (bit 7 = 0), HPF 150Hz (bits [6:5] = 2), NORMAL mode, muted during startup */
     for (uint32_t d = 0; d < 2U; d++) {
@@ -484,6 +516,15 @@ int qcom_mic_hw_start(QCOM_MIC_CTX *m) {
         /* PCM_RATE = 4 (48 kHz), PGA_MUTE = 1 (bit 4), CLK_EN = 1 (bit 5) */
         mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 5) | (1U << 4) | 4U);
         mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_VOL_CTL(d), qcom_tx_macro_vol_reg(m->gain_db[d]));
+    }
+
+    /* Commit the HPF cutoff (Linux tx_macro_tx_hpf_corner_freq_callback, AMIC path):
+     * CDC_TXn_TX_PATH_SEC2(n) = 0x0418 + 0x80*n; F_CHANGE=bit1, ZERO_GATE=bit0.
+     * Without this latch sequence the HPF value in CFG0 is not applied, so the
+     * 20-200 Hz microphone rumble/hum passes straight through. */
+    for (uint32_t d = 0; d < 2U; d++) {
+        mic_upd32(m, QMIC_REG_TX_MACRO, (0x0418U + 0x80U * d), 0x03U, 0x02U);
+        mic_upd32(m, QMIC_REG_TX_MACRO, (0x0418U + 0x80U * d), 0x03U, 0x01U);
     }
 
     /* Settle 20 ms, release WCD9380 HPF init, then unmute DEC0 & DEC1 */

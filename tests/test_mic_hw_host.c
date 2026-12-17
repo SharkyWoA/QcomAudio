@@ -1,5 +1,5 @@
 /*
- * Host ASan+UBSan unit test for qcom_mic_hw.c (Linux-mainline 1:1 SM8550 WCD9380 + SoundWire TX + TX Macro)
+ * Host ASan+UBSan unit test for qcom_mic_hw.c (sheng SM8550 WCD9380 + SoundWire TX + TX Macro)
  */
 #include <assert.h>
 #include <stdio.h>
@@ -147,9 +147,19 @@ int main(void) {
     assert((hw.wcd_regs[WCD938X_ANA_MICB1] & 0xC0U) == 0x40U);
     assert((hw.wcd_regs[WCD938X_ANA_MICB4] & 0xC0U) == 0x40U);
     assert(hw.wcd_regs[SDW_DPN_CHANNELEN(1U, 1U)] == 0x01U); /* ADC1 */
-    assert(hw.wcd_regs[SDW_DPN_CHANNELEN(2U, 1U)] == 0x03U); /* ADC3+ADC4 per HiFi.conf */
-    assert(hw.tx_regs[CDC_TX_INP_MUX_ADC_MUXn_CFG0(0U) / 4U] == 0x02U); /* DEC0 <- SWR_MIC1 */
-    assert(hw.tx_regs[CDC_TX_INP_MUX_ADC_MUXn_CFG0(1U) / 4U] == 0x01U); /* DEC1 <- SWR_MIC0 */
+    assert(hw.wcd_regs[SDW_DPN_CHANNELEN(2U, 1U)] == 0x02U); /* ADC4 */
+    assert(hw.wcd_regs[SDW_DPN_LANECTRL(1U, 1U)] == 1U);
+    assert(hw.wcd_regs[SDW_DPN_LANECTRL(2U, 1U)] == 2U);
+    assert((hw.swr_regs[SWRM_DPn_PORT_CTRL_BANK(3U, 1U) / 4U] >> 24) == 1U);
+    assert((hw.swr_regs[SWRM_DPn_PORT_CTRL_BANK(4U, 1U) / 4U] >> 24) == 2U);
+    assert(hw.swr_regs[SWRM_DPn_PORT_CTRL_2_BANK(3U, 1U) / 4U] == 1U);
+    assert(hw.swr_regs[SWRM_DPn_PORT_CTRL_2_BANK(4U, 1U) / 4U] == 2U);
+    assert((hw.wcd_regs[WCD938X_ANA_TX_CH1] & 0x1FU) == 5U);
+    assert((hw.wcd_regs[WCD938X_ANA_TX_CH4] & 0x1FU) == 5U);
+    assert((hw.wcd_regs[WCD938X_MICB1_TEST_CTL_2] & 1U) == 1U);
+    assert((hw.wcd_regs[WCD938X_MICB4_TEST_CTL_2] & 1U) == 1U);
+    assert(hw.tx_regs[CDC_TX_INP_MUX_ADC_MUXn_CFG0(0U) / 4U] == 0x05U); /* DEC0 <- SWR_MIC4 */
+    assert(hw.tx_regs[CDC_TX_INP_MUX_ADC_MUXn_CFG0(1U) / 4U] == 0x0AU); /* DEC1 <- SWR_MIC9 */
     assert(hw.tx_regs[CDC_TXn_TX_PATH_CTL(0U) / 4U] == ((1U << 5) | 4U)); /* CLK_EN, unmuted, 48kHz */
     assert(hw.tx_regs[CDC_TXn_TX_PATH_CTL(1U) / 4U] == ((1U << 5) | 4U));
     assert(hw.tx_regs[CDC_TXn_TX_VOL_CTL(0U) / 4U] == 6U);
@@ -169,6 +179,6 @@ int main(void) {
     assert(m.initialized == 0U);
     assert(hw.prm_on[QMIC_PRM_CLK_TX_MCLK] == 0);
 
-    printf("PASS: test_mic_hw_host (ASan+UBSan clean, 100%% Linux mainline 1:1 verified)\n");
+    printf("PASS: test_mic_hw_host\n");
     return 0;
 }
