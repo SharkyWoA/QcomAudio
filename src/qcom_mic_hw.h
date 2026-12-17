@@ -128,6 +128,22 @@ extern "C" {
 #define WCD938X_DIGITAL_CDC_REQ_CTL             0x3457U
 #define WCD938X_DIGITAL_CDC_DMIC_CTL            0x345BU
 #define WCD938X_DIGITAL_EFUSE_REG_0             0x34B0U
+#define WCD938X_DIGITAL_TX_REQ_FB_CTL_0         0x34D0U
+#define WCD938X_DIGITAL_TX_REQ_FB_CTL_1         0x34D1U
+#define WCD938X_DIGITAL_TX_REQ_FB_CTL_2         0x34D2U
+#define WCD938X_DIGITAL_TX_REQ_FB_CTL_3         0x34D3U
+#define WCD938X_DIGITAL_TX_REQ_FB_CTL_4         0x34D4U
+#define WCD938X_MICB1_TEST_CTL_1                0x306BU
+#define WCD938X_MICB2_TEST_CTL_1                0x306EU
+#define WCD938X_MICB3_TEST_CTL_1                0x3071U
+#define WCD938X_MICB4_TEST_CTL_1                0x3074U
+#define WCD938X_MICB1_TEST_CTL_2                0x306CU
+#define WCD938X_MICB2_TEST_CTL_2                0x306FU
+#define WCD938X_MICB3_TEST_CTL_2                0x3072U
+#define WCD938X_MICB4_TEST_CTL_2                0x3075U
+#define WCD938X_TX_3_4_TEST_BLK_EN2             0x308FU
+#define WCD938X_HPH_SURGE_HPHLR_SURGE_EN        0x30E2U
+
 
 /* LPASS VA Macro (0x06D44000) & TX Macro (0x06AE0000) Registers */
 #define CDC_VA_CLK_RST_CTRL_MCLK_CONTROL        0x0000U
