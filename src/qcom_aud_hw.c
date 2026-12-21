@@ -1132,6 +1132,9 @@ struct _QCOM_AUD_HW {
     PCALLBACK_OBJECT    AlsPubCb;
     PCALLBACK_OBJECT    AlsReqCb;
     PVOID               AlsReqReg;
+    PCALLBACK_OBJECT    AlsCtlCb;
+    PVOID               AlsCtlReg;
+    volatile LONG       AlsHostDisabled;   /* 1 when Windows disables ALS / auto-brightness */
     uint32_t            AlsSvcNode;
     uint32_t            AlsSvcPort;
     uint16_t            AlsTxnId;
@@ -4843,14 +4846,22 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
             (ev.found_suid.low || ev.found_suid.high)) {
             Hw->AlsSuid = ev.found_suid;
             Hw->AlsSuidValid = 1U;
-            QcomAudLogFmt("[ALS] ambient_light SUID=0x%016llx_%016llx -> enabling ON_CHANGE\r\n",
-                          (unsigned long long)Hw->AlsSuid.high, (unsigned long long)Hw->AlsSuid.low);
-            QcomAudLogFlush();
-            uint8_t cfg[96];
-            size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
-            if (clen > 0U) {
-                QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
-                Hw->AlsEnabled = 1U;
+            if (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) == 0 &&
+                InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) == 0 &&
+                InterlockedCompareExchange(&Hw->AlsHostDisabled, 0, 0) == 0) {
+                QcomAudLogFmt("[ALS] ambient_light SUID=0x%016llx_%016llx -> enabling ON_CHANGE\r\n",
+                              (unsigned long long)Hw->AlsSuid.high, (unsigned long long)Hw->AlsSuid.low);
+                QcomAudLogFlush();
+                uint8_t cfg[96];
+                size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
+                if (clen > 0U) {
+                    QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                    Hw->AlsEnabled = 1U;
+                }
+            } else {
+                QcomAudLogFmt("[ALS] ambient_light SUID=0x%016llx_%016llx (deferred: disabled/standby)\r\n",
+                              (unsigned long long)Hw->AlsSuid.high, (unsigned long long)Hw->AlsSuid.low);
+                QcomAudLogFlush();
             }
         }
         if (ev.has_suid_resp && !Hw->AccSuidValid && strcmp(ev.suid_data_type, "accel") == 0 &&
@@ -4921,8 +4932,19 @@ static VOID QcomAudAlsReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argume
     UNREFERENCED_PARAMETER(Argument1);
     UNREFERENCED_PARAMETER(Argument2);
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
-    if (Hw && Hw->AlsHasLive && Hw->AlsPubCb) {
+    if (Hw && Hw->AlsHasLive && Hw->AlsPubCb &&
+        InterlockedCompareExchange(&Hw->AlsHostDisabled, 0, 0) == 0) {
         ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)Hw->AlsLastLux, (PVOID)(ULONG_PTR)Hw->AlsLastAcc);
+    }
+}
+
+static VOID QcomAudAlsCtlCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (!Hw) return;
+    LONG disabled = (Argument1 == NULL) ? 1L : 0L;
+    if (InterlockedExchange(&Hw->AlsHostDisabled, disabled) != disabled) {
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
     }
 }
 
@@ -6303,36 +6325,43 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
 
         if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
 
-        /* 5b. Pause/resume QSH 10 Hz accel + ALS on screen-off / Modern Standby so ADSP
-         *     stops firing 10 Hz IPCC wakeups during standby. */
+        /* 5b. Pause/resume QSH 10 Hz accel on screen-off/Modern Standby and ALS on
+         *     screen-off/Modern Standby OR Windows auto-brightness disabled. */
         {
-            uint8_t wantQshPause = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0 ||
-                                    InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) != 0) ? 1U : 0U;
-            if (wantQshPause && !Hw->QshPaused && (Hw->AccEnabled || Hw->AlsEnabled)) {
-                uint8_t cfg[96];
-                if (Hw->AccEnabled && Hw->AccSuidValid) {
-                    size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AccSuid);
-                    if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
-                    Hw->AccEnabled = 0U;
-                }
-                if (Hw->AlsEnabled && Hw->AlsSuidValid) {
-                    size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AlsSuid);
-                    if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
-                    Hw->AlsEnabled = 0U;
-                }
-                Hw->QshPaused = 1U;
-            } else if (!wantQshPause && Hw->QshPaused) {
-                uint8_t cfg[96];
-                if (Hw->AlsSuidValid && !Hw->AlsEnabled) {
-                    size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
-                    if (clen > 0U) { QaudAlsSendPb(Hw, cfg, (uint16_t)clen); Hw->AlsEnabled = 1U; }
-                }
-                if (Hw->AccSuidValid && !Hw->AccEnabled) {
-                    size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 10.0f);
-                    if (clen > 0U) { QaudAlsSendPb(Hw, cfg, (uint16_t)clen); Hw->AccEnabled = 1U; }
-                }
-                Hw->QshPaused = 0U;
+            LONG dispOffNowQsh = InterlockedCompareExchange(&Hw->DisplayOff, 0, 0);
+            LONG lpeNowQsh     = InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0);
+            LONG alsHostOff    = InterlockedCompareExchange(&Hw->AlsHostDisabled, 0, 0);
+            uint8_t wantAccPause = (dispOffNowQsh != 0 || lpeNowQsh != 0) ? 1U : 0U;
+            uint8_t wantAlsPause = (wantAccPause || alsHostOff != 0) ? 1U : 0U;
+            uint8_t cfg[96];
+
+            if (wantAccPause && Hw->AccEnabled && Hw->AccSuidValid) {
+                size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AccSuid);
+                if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                Hw->AccEnabled = 0U;
+            } else if (!wantAccPause && !Hw->AccEnabled && Hw->AccSuidValid) {
+                size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 10.0f);
+                if (clen > 0U) { QaudAlsSendPb(Hw, cfg, (uint16_t)clen); Hw->AccEnabled = 1U; }
             }
+
+            if (wantAlsPause && Hw->AlsEnabled && Hw->AlsSuidValid) {
+                size_t clen = qsh_pb_encode_client_disable(cfg, sizeof(cfg), Hw->AlsSuid);
+                if (clen > 0U) QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                Hw->AlsEnabled = 0U;
+                QcomAudLogFmt("[ALS] disabled (dispOff=%ld lpe=%ld hostOff=%ld)\r\n",
+                              dispOffNowQsh, lpeNowQsh, alsHostOff);
+                QcomAudLogFlush();
+            } else if (!wantAlsPause && !Hw->AlsEnabled && Hw->AlsSuidValid) {
+                size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
+                if (clen > 0U) {
+                    QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                    Hw->AlsEnabled = 1U;
+                    QcomAudLogFmt("[ALS] enabled (dispOff=%ld lpe=%ld hostOff=%ld)\r\n",
+                                  dispOffNowQsh, lpeNowQsh, alsHostOff);
+                    QcomAudLogFlush();
+                }
+            }
+            Hw->QshPaused = wantAccPause;
         }
 
         /* 6. Cap SMEM GLink poll sleep using verified IPCC hardware IRQ if active,
@@ -6771,9 +6800,9 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         InitializeObjectAttributes(&oaKbdReq, &uKbdReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         (void)ExCreateCallback(&hw->KbdReqCb, &oaKbdReq, TRUE, TRUE);
 
-        /* Shared ADSP QSH ALS lux publisher -> QcomSensors (\\Callback\\WinShengAlsLux) */
-        UNICODE_STRING uAlsPub, uAlsReq;
-        OBJECT_ATTRIBUTES oaAlsPub, oaAlsReq;
+        /* Shared ADSP QSH ALS lux publisher & enable/disable control -> QcomSensors */
+        UNICODE_STRING uAlsPub, uAlsReq, uAlsCtl;
+        OBJECT_ATTRIBUTES oaAlsPub, oaAlsReq, oaAlsCtl;
         RtlInitUnicodeString(&uAlsPub, L"\\Callback\\WinShengAlsLux");
         InitializeObjectAttributes(&oaAlsPub, &uAlsPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         (void)ExCreateCallback(&hw->AlsPubCb, &oaAlsPub, TRUE, TRUE);
@@ -6781,6 +6810,11 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         InitializeObjectAttributes(&oaAlsReq, &uAlsReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         if (NT_SUCCESS(ExCreateCallback(&hw->AlsReqCb, &oaAlsReq, TRUE, TRUE)) && hw->AlsReqCb) {
             hw->AlsReqReg = ExRegisterCallback(hw->AlsReqCb, QcomAudAlsReqCb, hw);
+        }
+        RtlInitUnicodeString(&uAlsCtl, L"\\Callback\\WinShengAlsCtl");
+        InitializeObjectAttributes(&oaAlsCtl, &uAlsCtl, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->AlsCtlCb, &oaAlsCtl, TRUE, TRUE)) && hw->AlsCtlCb) {
+            hw->AlsCtlReg = ExRegisterCallback(hw->AlsCtlCb, QcomAudAlsCtlCb, hw);
         }
 
         /* Shared ADSP QSH 3D Accelerometer publisher -> QcomSensors (\\Callback\\WinShengAccel) */
@@ -6911,6 +6945,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         ExUnregisterCallback(Hw->AlsReqReg);
         Hw->AlsReqReg = NULL;
     }
+    if (Hw->AlsCtlReg) {
+        ExUnregisterCallback(Hw->AlsCtlReg);
+        Hw->AlsCtlReg = NULL;
+    }
     if (Hw->AccReqReg) {
         ExUnregisterCallback(Hw->AccReqReg);
         Hw->AccReqReg = NULL;
@@ -6945,6 +6983,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (Hw->AlsReqCb) {
         ObDereferenceObject(Hw->AlsReqCb);
         Hw->AlsReqCb = NULL;
+    }
+    if (Hw->AlsCtlCb) {
+        ObDereferenceObject(Hw->AlsCtlCb);
+        Hw->AlsCtlCb = NULL;
     }
     if (Hw->AlsPubCb) {
         ObDereferenceObject(Hw->AlsPubCb);
