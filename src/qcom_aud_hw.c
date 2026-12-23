@@ -6705,7 +6705,8 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
     hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
     hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
-    hw->ExperimentalChargeBypass = QcomAudReadRegDword(L"ExperimentalChargeBypass", 0U) == 1U;
+    /* Control Center opts in per request. Keep an explicit device-wide opt-out. */
+    hw->ExperimentalChargeBypass = QcomAudReadRegDword(L"ExperimentalChargeBypass", 1U) == 1U;
     QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u\r\n",
                  hw->CaptureProbeMode, hw->InspectSpkProtFw,
                  hw->UcsiStartDelayMs, hw->FgInitDelayMs, hw->ChargeLimitPct);
