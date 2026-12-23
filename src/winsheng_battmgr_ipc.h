@@ -26,6 +26,10 @@ typedef unsigned long long uint64_t;
 
 #define WINSHENG_BATTMGR_CB_NAME        L"\\Callback\\WinShengBattmgr"
 #define WINSHENG_BATTMGR_REQ_CB_NAME    L"\\Callback\\WinShengBattmgrReq"
+#define WINSHENG_BATTMGR_REQ_REFRESH     1U
+#define WINSHENG_BATTMGR_REQ_CHARGE_MODE 2U
+#define WINSHENG_CHARGE_MODE_AUTO        0U
+#define WINSHENG_CHARGE_MODE_BYPASS      1U
 
 #define WINSHENG_BATTMGR_MAGIC          0x54544142U /* 'BATT' */
 #define WINSHENG_BATTMGR_VERSION        2U

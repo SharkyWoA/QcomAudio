@@ -383,6 +383,8 @@ void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
     cli->fixed_seed_index    = -1;
     cli->smart_chg_wanted    = -1;
     cli->smart_chg_in_flight = -1;
+    cli->charge_bypass_wanted = -1;
+    cli->charge_bypass_in_flight = -1;
     cli->kbd_last_sent       = -1;
     cli->work_snap.Magic     = WINSHENG_BATTMGR_MAGIC;
     cli->work_snap.Version   = WINSHENG_BATTMGR_VERSION;
@@ -450,6 +452,20 @@ void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct) {
         cli->smart_chg_verify_pending = 0U;
         cli->refresh_requested     = 1;
     }
+}
+
+void bm_reactor_set_charge_bypass(BM_CLIENT *cli, int enable) {
+    if (!cli) return;
+    enable = enable ? 1 : 0;
+    if (enable && (cli->charge_limit_pct || cli->smart_chg_wanted >= 0 ||
+                   cli->smart_chg_verify_pending || !cli->smart_chg_valid ||
+                   cli->smart_chg_raw != 0U)) return;
+    if (!enable && !cli->charge_bypass_needs_clear &&
+        cli->charge_bypass_wanted != 1) return;
+    if (cli->charge_bypass_wanted == enable) return;
+    cli->charge_bypass_wanted = (int8_t)enable;
+    cli->charge_bypass_tries = 0;
+    cli->refresh_requested = 1;
 }
 
 void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow) {
@@ -2601,6 +2617,22 @@ static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
         break;
     }
 
+    case BM_TASK_CHARGE_BYPASS: {
+        int8_t sent = cli->charge_bypass_in_flight;
+        cli->charge_bypass_in_flight = -1;
+        if (ok) {
+            if (sent == 0) cli->charge_bypass_needs_clear = 0;
+            if (cli->charge_bypass_wanted == sent) cli->charge_bypass_wanted = -1;
+            cli->refresh_requested = 1;
+            bm_log(cli, "[BYPASS] ADSP acknowledged charging_suspend_battery\r\n");
+        } else if (cli->charge_bypass_tries >= BM_SMART_CHG_MAX_TRIES) {
+            cli->charge_bypass_wanted = (sent == 1) ? 0 : -1;
+            cli->charge_bypass_tries = 0;
+            bm_log(cli, "[BYPASS] charging_suspend_battery unconfirmed\r\n");
+        }
+        break;
+    }
+
     case BM_TASK_SDP_CDP_ICL:
         cli->icl_attempts++;
         cli->icl_pending_ua = 0U;
@@ -2895,8 +2927,22 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         wait_ms = bm_min_wait(wait_ms, now_ms, cli->ovp_recover_due_ms);
     }
 
-    /* Priority 2b: opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass write (NEVER writes 0x2a!) */
-    if (cli->smart_chg_wanted >= 0 && cli->smart_chg_in_flight < 0 &&
+    /* A bypass write may take effect even if its response is lost. */
+    if (cli->charge_bypass_wanted >= 0 && cli->charge_bypass_in_flight < 0 &&
+        cli->charge_bypass_tries < BM_SMART_CHG_MAX_TRIES) {
+        uint32_t wval = cli->charge_bypass_wanted ? 1U : 0U;
+        if (bm_send_prop_req(cli, BM_TASK_CHARGE_BYPASS, BATTMGR_XM_PROPERTY_SET,
+                             XM_PROP_CHARGING_SUSPEND_BATTERY, wval, now_ms) == 0) {
+            cli->charge_bypass_in_flight = cli->charge_bypass_wanted;
+            if (wval == 1U) cli->charge_bypass_needs_clear = 1;
+            cli->charge_bypass_tries++;
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
+    }
+
+    /* Priority 2c: opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass write */
+    if (!cli->charge_bypass_needs_clear && cli->smart_chg_wanted >= 0 && cli->smart_chg_in_flight < 0 &&
         cli->smart_chg_tries < BM_SMART_CHG_MAX_TRIES) {
         uint32_t wval = bm_smart_chg_encode_write(cli, cli->smart_chg_wanted);
         if (bm_send_prop_req(cli, BM_TASK_SMART_CHG, BATTMGR_XM_PROPERTY_SET,

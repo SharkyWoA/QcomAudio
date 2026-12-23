@@ -1002,6 +1002,7 @@ struct _QCOM_AUD_HW {
     ULONG               UcsiStartDelayMs;
     ULONG               FgInitDelayMs;
     ULONG               ChargeLimitPct;
+    ULONG               ExperimentalChargeBypass;
 
     /* Attached WaveRT ring buffer */
     uint8_t            *RingVa;
@@ -1107,6 +1108,7 @@ struct _QCOM_AUD_HW {
     KEVENT              BattmgrStopEvent;
     volatile LONG       BattmgrTerminate;
     volatile LONG       BattResyncReq;
+    volatile LONG       BattChargeModeRequest;
     volatile LONG       DisplayOff;
     volatile LONG       LowPowerEpoch;
     PVOID               DispPowerReg;
@@ -4930,7 +4932,6 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
 
 static VOID QcomAudAlsReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
     UNREFERENCED_PARAMETER(Argument1);
-    UNREFERENCED_PARAMETER(Argument2);
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
     if (Hw && Hw->AlsHasLive && Hw->AlsPubCb &&
         InterlockedCompareExchange(&Hw->AlsHostDisabled, 0, 0) == 0) {
@@ -5929,10 +5930,16 @@ static VOID PublishBattSnapshot(QCOM_AUD_HW *Hw, const WINSHENG_BATTMGR_SNAPSHOT
 }
 
 static VOID QcomAudBattmgrReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
-    UNREFERENCED_PARAMETER(Argument1);
     UNREFERENCED_PARAMETER(Argument2);
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
     if (!Hw) return;
+    if ((ULONG_PTR)Argument1 == WINSHENG_BATTMGR_REQ_CHARGE_MODE) {
+        ULONG_PTR mode = (ULONG_PTR)Argument2;
+        if (!Hw->ExperimentalChargeBypass || mode > WINSHENG_CHARGE_MODE_BYPASS) return;
+        InterlockedExchange(&Hw->BattChargeModeRequest, (LONG)mode + 1);
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+        return;
+    }
     InterlockedExchange(&Hw->BattResyncReq, 1);
     KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -6116,6 +6123,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             pmicObsDumps = 0U;
             pollTicks = 0U;
             reactorStartMs = BmIoNowMs(Hw);
+            InterlockedExchange(&Hw->BattChargeModeRequest, 0);
             periodic25Done = FALSE;
             periodic55Done = FALSE;
             ucsiReadyDumped = FALSE;
@@ -6198,6 +6206,17 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             }
 
             int dispOff = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
+            LONG request = InterlockedExchange(&Hw->BattChargeModeRequest, 0);
+            ULONG required = WINSHENG_BM_VALID_SOC | WINSHENG_BM_VALID_TEMP | WINSHENG_BM_VALID_USB;
+            BOOLEAN eligible = !dispOff && !InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) &&
+                (snap.ValidMask & required) == required && snap.UsbOnline == 1U &&
+                snap.Percent >= 25U && snap.TempC_x100 >= 0 && snap.TempC_x100 < 4200;
+            if (!eligible || request == (LONG)WINSHENG_CHARGE_MODE_AUTO + 1) {
+                bm_reactor_set_charge_bypass(&cli, 0);
+            } else if (request == (LONG)WINSHENG_CHARGE_MODE_BYPASS + 1 &&
+                       !cli.charge_bypass_needs_clear) {
+                bm_reactor_set_charge_bypass(&cli, 1);
+            }
             if (InterlockedCompareExchange(&Hw->DpTeardownPending, 0, 0) != 0) {
                 QcomAudHwDpTeardownIfIdle(Hw);
             }
@@ -6686,6 +6705,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
     hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
     hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
+    hw->ExperimentalChargeBypass = QcomAudReadRegDword(L"ExperimentalChargeBypass", 0U) == 1U;
     QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u\r\n",
                  hw->CaptureProbeMode, hw->InspectSpkProtFw,
                  hw->UcsiStartDelayMs, hw->FgInitDelayMs, hw->ChargeLimitPct);

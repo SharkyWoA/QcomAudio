@@ -205,6 +205,7 @@ extern "C" {
 #define XM_BATT_APDO_MAX                0x32U
 #define XM_BATT_POWER_MAX               0x33U
 #define XM_PROP_SMART_CHG               0x70U /* Xiaomi ADSP hardware-bypass charge limit (opt-in) */
+#define XM_PROP_CHARGING_SUSPEND_BATTERY 0xdbU /* Linux charge_behaviour bypass */
 #define XM_BATT_FG1_RM                  0x8aU
 #define XM_BATT_FG1_FCC                 0x8bU
 #define XM_BATT_FG_FAST_CHARGE          0x8fU
@@ -334,6 +335,7 @@ typedef enum _BM_REQ_OWNER_TASK {
     BM_TASK_KEYBOARD_PLUGIN,
     BM_TASK_OVP_RECOVER,
     BM_TASK_SMART_CHG,
+    BM_TASK_CHARGE_BYPASS,
     BM_TASK_AUTH,
     BM_TASK_SDP_CDP_ICL,
     BM_TASK_REFRESH,
@@ -499,6 +501,10 @@ typedef struct _BM_CLIENT {
     uint8_t   smart_chg_active;          /* 1=confirmed active bypass */
     uint8_t   smart_chg_faulted;
     uint8_t   smart_chg_seen_in_cycle;
+    int8_t    charge_bypass_wanted;     /* -1=idle, 0=normal, 1=bypass */
+    int8_t    charge_bypass_in_flight;
+    uint8_t   charge_bypass_tries;
+    uint8_t   charge_bypass_needs_clear;
     uint32_t  smart_chg_raw;
     int       smart_chg_valid;
     uint32_t  smart_chg_writes;
@@ -550,6 +556,8 @@ void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
 void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct);
+/* Set Linux-compatible charge_behaviour. 0=auto, 1=inhibit-charge (bypass). */
+void bm_reactor_set_charge_bypass(BM_CLIENT *cli, int enable);
 void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
                                    void (*on_altmode)(void *ctx, uint32_t packed),
                                    void *altmode_ctx);
