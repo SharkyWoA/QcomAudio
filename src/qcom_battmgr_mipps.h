@@ -448,6 +448,12 @@ typedef struct _BM_CLIENT {
     int       ucsi_connect_change_latched;
     uint64_t  ucsi_start_delay_ms;
     uint64_t  ucsi_start_at_ms;
+    /* UCSI loss-of-service recovery (issue #14): schedule a full PPM reinit */
+    int       ucsi_reinit_pending;
+    uint64_t  ucsi_reinit_at_ms;
+    uint32_t  ucsi_reinit_count;
+    uint32_t  ucsi_init_retries;
+    const char *ucsi_reinit_reason;
 
     /* Altmode PAN (owner 32780): opt-in PAN_EN (with ACK retry) + 1:1 Linux pmic_glink_altmode decode + PAN_ACK */
     int       pan_enable_requested;
@@ -517,6 +523,7 @@ typedef struct _BM_CLIENT {
     uint32_t  auth_active_gen;
     uint32_t  auth_attempt;
     uint32_t  auth_sub_tries;
+    uint32_t  auth_defer_count;
     uint64_t  auth_next_ms;
     uint64_t  auth_deadline_ms;
     int       fixed_seed_index;    /* -1 = random, 0..9 = deterministic test seed */

@@ -505,6 +505,7 @@ static void bm_cancel_adapter_auth(BM_CLIENT *cli, const char *reason) {
     }
     cli->auth_attempt      = 0U;
     cli->auth_sub_tries    = 0U;
+    cli->auth_defer_count  = 0U;
     cli->auth_done_for_gen = 0U;
     cli->auth_active_gen   = 0U;
     cli->auth_next_ms      = 0ULL;
@@ -534,6 +535,10 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_ready           = 0;
     cli->ucsi_inflight_op     = 0;
     cli->ucsi_connect_change_latched = 0;
+    cli->ucsi_reinit_pending  = 0;
+    cli->ucsi_reinit_at_ms    = 0ULL;
+    cli->ucsi_init_retries    = 0U;
+    cli->ucsi_reinit_reason   = NULL;
     cli->ucsi_start_at_ms     = now_ms + cli->ucsi_start_delay_ms;
     cli->fg_start_at_ms       = now_ms + cli->fg_init_delay_ms;
     cli->pan_enable_sent      = 0;
@@ -644,6 +649,29 @@ static int bm_ucsi_send_read(BM_CLIENT *cli, uint64_t now_ms) {
     return 0;
 }
 
+/* Schedule a full UCSI PPM re-initialisation (ReadBuf -> PPM_RESET -> ...).
+ * Pauses the UCSI state machine until the delay expires; min 250 ms, max 10 s. */
+static void bm_ucsi_schedule_reinit(BM_CLIENT *cli, uint64_t now_ms,
+                                    const char *reason, uint32_t delay_ms) {
+    if (!cli) return;
+    if (delay_ms < 250U) delay_ms = 250U;
+    if (delay_ms > 10000U) delay_ms = 10000U;
+    if (cli->ucsi_reinit_pending && cli->ucsi_reinit_at_ms <= now_ms + (uint64_t)delay_ms) {
+        return; /* keep the earlier deadline */
+    }
+    cli->ucsi_reinit_pending = 1;
+    cli->ucsi_reinit_at_ms   = now_ms + (uint64_t)delay_ms;
+    cli->ucsi_reinit_reason  = reason;
+    {
+        char msg[160];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[UCSI] reinit scheduled reason=%s delay=%ums\r\n",
+                    reason ? reason : "unknown", (unsigned)delay_ms);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+    }
+}
+
 static int bm_ucsi_send_write(BM_CLIENT *cli, uint64_t command, uint64_t now_ms) {
     if (!cli || !cli->ops.send_pkt || cli->ucsi_version == 0U) return -1;
     uint32_t blen = bm_ucsi_effective_blen(cli);
@@ -671,11 +699,7 @@ static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
         cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
     } else {
         cli->ucsi_sub = UCSI_SUB_NONE;
-        if (cli->ucsi_ready) {
-            cli->ucsi_step = UCSI_STEP_READY;
-        } else {
-            cli->ucsi_step = UCSI_STEP_FAILED;
-        }
+        bm_ucsi_schedule_reinit(cli, now_ms, "command write send failed", 500U);
     }
 }
 
@@ -784,7 +808,7 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
 
     case UCSI_STEP_PPM_RESET:
         if (cli->ucsi_cmd_had_error) {
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            bm_ucsi_schedule_reinit(cli, now_ms, "PPM_RESET error", 500U);
             return;
         }
         bm_ucsi_begin_cmd(cli, UCSI_STEP_ENABLE_MIN,
@@ -794,7 +818,7 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
 
     case UCSI_STEP_ENABLE_MIN:
         if (cli->ucsi_cmd_had_error) {
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            bm_ucsi_schedule_reinit(cli, now_ms, "ENABLE_MIN error", 500U);
             return;
         }
         bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_CAP, UCSI_CMD_GET_CAPABILITY,
@@ -803,7 +827,7 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
 
     case UCSI_STEP_GET_CAP:
         if (cli->ucsi_cmd_had_error) {
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            bm_ucsi_schedule_reinit(cli, now_ms, "GET_CAP error", 500U);
             return;
         }
         cli->ucsi_init_conn_idx = 1U;
@@ -834,10 +858,12 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
 
     case UCSI_STEP_ENABLE_ALL:
         if (cli->ucsi_cmd_had_error) {
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            bm_ucsi_schedule_reinit(cli, now_ms, "ENABLE_ALL error", 500U);
             return;
         }
         cli->ucsi_ready = 1;
+        cli->ucsi_init_retries = 0U;
+        cli->ucsi_reinit_pending = 0;
         cli->ucsi_ind_pending = 0;
         {
             char msg[224];
@@ -881,6 +907,7 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
             msg[sizeof(msg) - 1U] = 0;
             bm_log(cli, msg);
             cli->ucsi_step = UCSI_STEP_READY;
+            bm_ucsi_schedule_reinit(cli, now_ms, "SET_UOR error", 300U);
         } else {
             bm_log(cli, "[UCSI] SET_UOR(DFP) OK -> polling connector status\r\n");
             cli->ucsi_active_conn = 1U;
@@ -934,8 +961,8 @@ static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t le
         cli->ucsi_sub = UCSI_SUB_NONE;
         cli->ucsi_version = bm_rd_le16(cli->ucsi_buf + UCSI_OFF_VERSION);
         if (cli->ucsi_version == 0U) {
-            bm_log(cli, "[USBC] init failed: version=0\r\n");
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            bm_log(cli, "[USBC] init version=0 -> will retry\r\n");
+            bm_ucsi_schedule_reinit(cli, now_ms, "initial read version=0", 1000U);
             return;
         }
         if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
@@ -1117,22 +1144,57 @@ static void bm_ucsi_on_write_resp(BM_CLIENT *cli, uint32_t rc, uint64_t now_ms) 
 }
 
 static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
+    /* Pending full re-init (issue #14): pause UCSI traffic until the deadline,
+     * then restart from FIRST_READ with a 250 ms settle delay. */
+    if (cli->ucsi_reinit_pending) {
+        if (now_ms < cli->ucsi_reinit_at_ms) {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_reinit_at_ms);
+            return;
+        }
+        cli->ucsi_reinit_pending = 0;
+        cli->ucsi_reinit_count++;
+        cli->ucsi_ready = 0;
+        cli->ucsi_step = UCSI_STEP_FIRST_READ;
+        cli->ucsi_sub = UCSI_SUB_NONE;
+        cli->ucsi_inflight_op = 0;
+        cli->ucsi_start_at_ms = now_ms + 250ULL;
+        cli->ucsi_data_host_sent = 0;
+        cli->ucsi_data_host_error = 0;
+        cli->ucsi_cmd_had_error = 0;
+        cli->ucsi_poll_count = 0U;
+        cli->ucsi_pending_conn_change = 0;
+        cli->ucsi_ind_pending = 0;
+        cli->ucsi_connect_change_latched = 0;
+        cli->ucsi_version = 0U;
+        cli->ucsi_buf_len = 0U;
+        {
+            char msg[160];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[UCSI] reinit reason=%s (#%u)\r\n",
+                        cli->ucsi_reinit_reason ? cli->ucsi_reinit_reason : "unknown",
+                        (unsigned)cli->ucsi_reinit_count);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        }
+    }
+
     if (cli->ucsi_step == UCSI_STEP_IDLE || cli->ucsi_step == UCSI_STEP_FAILED) {
         return;
     }
 
     if (cli->ucsi_inflight_op != 0) {
         if (now_ms >= cli->ucsi_inflight_deadline_ms) {
+            int was_ready = cli->ucsi_ready;
             bm_log(cli, "[UCSI] GLink transaction timeout\r\n");
             cli->ucsi_inflight_op = 0;
             cli->ucsi_cmd_had_error = 1;
-            if (cli->ucsi_ready) {
+            cli->ucsi_sub = UCSI_SUB_NONE;
+            if (was_ready) {
                 cli->ucsi_step = UCSI_STEP_READY;
-                cli->ucsi_sub  = UCSI_SUB_NONE;
-            } else {
-                cli->ucsi_step = UCSI_STEP_FAILED;
-                cli->ucsi_sub  = UCSI_SUB_NONE;
             }
+            bm_ucsi_schedule_reinit(cli, now_ms, "transaction timeout", was_ready ? 500U : 1000U);
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_reinit_at_ms);
+            return;
         } else {
             *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
             return;
@@ -1148,7 +1210,24 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
             cli->ucsi_sub = UCSI_SUB_WAIT_READ;
             *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
         } else {
-            cli->ucsi_step = UCSI_STEP_FAILED;
+            uint32_t delay_ms;
+            cli->ucsi_init_retries++;
+            if (cli->ucsi_init_retries >= 6U) {
+                delay_ms = 10000U;
+            } else {
+                delay_ms = 1000U << (cli->ucsi_init_retries - 1U);
+                if (delay_ms > 10000U) delay_ms = 10000U;
+            }
+            cli->ucsi_start_at_ms = now_ms + (uint64_t)delay_ms;
+            {
+                char msg[128];
+                bm_snprintf(msg, sizeof(msg) - 1U,
+                            "[UCSI] first read send failed -> retry #%u in %ums\r\n",
+                            (unsigned)cli->ucsi_init_retries, (unsigned)delay_ms);
+                msg[sizeof(msg) - 1U] = 0;
+                bm_log(cli, msg);
+            }
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_start_at_ms);
         }
         return;
     }
@@ -1167,7 +1246,8 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
                 *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
             } else {
                 cli->ucsi_cmd_had_error = 1;
-                bm_ucsi_on_step_done(cli, now_ms);
+                bm_ucsi_schedule_reinit(cli, now_ms, "poll read send failed", 500U);
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_reinit_at_ms);
             }
         } else {
             *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_next_poll_ms);
@@ -1786,12 +1866,10 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
                 cli->attach_gen++;
                 bm_cancel_adapter_auth(cli, "usb-offline");
             } else if (cur->UsbOnline == 1U && prev == 0U) {
-                int ucsi_initializing = (!cli->ucsi_ready &&
-                                         cli->ucsi_step != UCSI_STEP_IDLE &&
-                                         cli->ucsi_step != UCSI_STEP_FAILED);
-                if (!ucsi_initializing && (cli->attach_gen == 0U || !cli->ucsi_ready || !cli->ucsi_connected)) {
-                    cli->attach_gen++;
-                }
+                /* Physical replug always starts a new attach generation, even when
+                 * UCSI is stuck reporting connected=1 or still initialising (#14). */
+                cli->attach_gen++;
+                bm_cancel_adapter_auth(cli, "usb-replug");
                 /* If FG1 failed at boot, allow one clean retry upon charger attach */
                 if (cli->fg_failed[0] && !cli->fg1_late_retry_done && cli->fg1_late_retry_at_ms > now_ms) {
                     cli->fg1_late_retry_at_ms = now_ms;
@@ -1853,6 +1931,32 @@ static void bm_auth_rand_bytes(BM_CLIENT *cli, uint8_t *out, size_t len, uint8_t
     }
 }
 
+/* Back off and retry MiPPS auth later (5s -> 10s -> 20s -> 40s -> 60s cap).
+ * Never marks auth_done_for_gen for a transient failure (#14). */
+static void bm_auth_defer_retry(BM_CLIENT *cli, uint64_t now_ms, const char *reason) {
+    uint64_t backoff;
+    cli->auth_defer_count++;
+    if (cli->auth_defer_count <= 1U)      backoff = 5000ULL;
+    else if (cli->auth_defer_count == 2U) backoff = 10000ULL;
+    else if (cli->auth_defer_count == 3U) backoff = 20000ULL;
+    else if (cli->auth_defer_count == 4U) backoff = 40000ULL;
+    else                                  backoff = 60000ULL;
+    cli->auth_state       = AUTH_ST_IDLE;
+    cli->auth_attempt     = 0U;
+    cli->auth_sub_tries   = 0U;
+    cli->auth_next_ms     = now_ms + backoff;
+    cli->auth_deadline_ms = 0ULL;
+    {
+        char msg[160];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[MIPPS] %s -> defer retry #%u in %ums\r\n",
+                    reason ? reason : "retry",
+                    (unsigned)cli->auth_defer_count, (unsigned)backoff);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+    }
+}
+
 static void bm_auth_schedule_mipps_retry_or_giveup(BM_CLIENT *cli, uint64_t now_ms, const char *reason) {
     cli->auth_attempt++;
     if (cli->auth_attempt < 3U) {
@@ -1868,12 +1972,11 @@ static void bm_auth_schedule_mipps_retry_or_giveup(BM_CLIENT *cli, uint64_t now_
     } else {
         char msg[128];
         bm_snprintf(msg, sizeof(msg) - 1U,
-                    "[MIPPS] %s -> giving up for attach gen=%u\r\n",
+                    "[MIPPS] %s -> backoff for attach gen=%u\r\n",
                     reason ? reason : "step failed", (unsigned)cli->auth_active_gen);
         msg[sizeof(msg) - 1U] = 0;
         bm_log(cli, msg);
-        cli->auth_done_for_gen = cli->auth_active_gen;
-        cli->auth_state        = AUTH_ST_IDLE;
+        bm_auth_defer_retry(cli, now_ms, reason);
     }
 }
 
@@ -2020,6 +2123,7 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
         if (ok && val == 1U) {
             cli->work_snap.FastchgMode = 1U;
             cli->auth_done_for_gen = cli->auth_active_gen;
+            cli->auth_defer_count  = 0U;
             cli->auth_state = AUTH_ST_IDLE;
             cli->next_diag_ms = now_ms + BM_DIAG_THROTTLE_MS;
             bm_log(cli, "[MIPPS] already verified & fastchg active\r\n");
@@ -2048,9 +2152,8 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
             if (cli->auth_sub_tries < 5U) {
                 cli->auth_next_ms = now_ms + BM_PDO2_SVID_RETRY_MS;
             } else {
-                bm_log(cli, "[MIPPS] PDO2=0 after 5 tries -> skipping Host role & VDM\r\n");
-                cli->auth_done_for_gen = cli->auth_active_gen;
-                cli->auth_state        = AUTH_ST_IDLE;
+                bm_log(cli, "[MIPPS] PDO2=0 after 5 tries -> defer retry\r\n");
+                bm_auth_defer_retry(cli, now_ms, "PDO2=0 after 5 tries");
             }
         }
         return;
@@ -2082,15 +2185,15 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
             msg[sizeof(msg) - 1U] = 0;
             bm_log(cli, msg);
             cli->auth_done_for_gen = cli->auth_active_gen;
+            cli->auth_defer_count  = 0U;
             cli->auth_state        = AUTH_ST_IDLE;
         } else {
             cli->auth_sub_tries++;
             if (cli->auth_sub_tries < 5U) {
                 cli->auth_next_ms = now_ms + BM_PDO2_SVID_RETRY_MS;
             } else {
-                bm_log(cli, "[MIPPS] SVID=0 after 5 tries -> skipping VDM\r\n");
-                cli->auth_done_for_gen = cli->auth_active_gen;
-                cli->auth_state        = AUTH_ST_IDLE;
+                bm_log(cli, "[MIPPS] SVID=0 after 5 tries -> defer retry\r\n");
+                bm_auth_defer_retry(cli, now_ms, "SVID=0 after 5 tries");
             }
         }
         return;
@@ -2269,6 +2372,7 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
         if (cli->mipps_pd_auth) {
             cli->work_snap.PdVerified = 1U;
             cli->auth_done_for_gen    = cli->auth_active_gen;
+            cli->auth_defer_count     = 0U;
             cli->auth_state           = AUTH_ST_IDLE;
             cli->next_diag_ms         = now_ms + BM_DIAG_THROTTLE_MS;
             cli->refresh_requested    = 1;
@@ -2286,6 +2390,9 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
 
 static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli->fg_auth_done) return 0;
+    /* Physical charging online is a hard gate (#14): never start MiPPS while
+     * the USB charger is unplugged, even if UCSI still reports connected=1. */
+    if (cli->work_snap.UsbOnline == 0U) return 0;
     /* Wait for UCSI init to finish (unless UCSI failed/disabled) so SET_UOR(DFP) is always available */
     if (!cli->ucsi_ready && cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
         return 0;
@@ -2293,8 +2400,9 @@ static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
     if (cli->attach_gen == 0U || cli->auth_done_for_gen == cli->attach_gen) return 0;
     if (now_ms < cli->auth_next_ms) return 0;
 
-    int connected = cli->ucsi_ready ? (cli->ucsi_connected != 0U)
-                                    : (cli->work_snap.UsbOnline != 0U);
+    /* UCSI connected state is advisory for role selection only; the physical
+     * UsbOnline snapshot decides whether a partner is really attached. */
+    int connected = (cli->work_snap.UsbOnline != 0U);
     if (!connected) return 0;
 
     int pd_sink = (cli->ucsi_ready && cli->ucsi_connected &&
@@ -2342,6 +2450,10 @@ static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
             if (cli->fg_failed[0] && !cli->fg_verified[0] &&
                 !cli->fg1_late_retry_done && cli->fg1_late_retry_at_ms > now_ms) {
                 *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->fg1_late_retry_at_ms);
+            }
+            if (cli->attach_gen != 0U && cli->auth_done_for_gen != cli->attach_gen &&
+                cli->auth_next_ms > now_ms) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
             }
             return 0;
         }
