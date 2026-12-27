@@ -137,6 +137,11 @@ typedef struct MockEnv {
     int      smart_chg_nav_unsupported;
     int      smart_chg_writes;
     uint32_t smart_chg_write_log[16];
+    /* Issue #14 fault injection */
+    int      set_uor_busy_once;
+    int      cancel_count;
+    int      read_fail_left;
+    int      read_drop_left;
 } MockEnv;
 
 static void mock_push_rx(MockEnv *m, const uint8_t *pkt, uint32_t len) {
@@ -422,6 +427,14 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
     }
 
     if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_READ_BUF_REQ) {
+        if (m->read_fail_left > 0) {
+            m->read_fail_left--;
+            return -1;
+        }
+        if (m->read_drop_left > 0) {
+            m->read_drop_left--;
+            return 0; /* accepted by transport but response never arrives */
+        }
         if (m->ucsi_first_read_ms == 0ULL) {
             m->ucsi_first_read_ms = m->now_ms;
         }
@@ -452,7 +465,8 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         uint8_t cmd_id = (uint8_t)(ctrl & 0xFFU);
         if (m->cmd_count < 128) m->cmds[m->cmd_count++] = ctrl;
 
-        if (m->awaiting_ack && cmd_id != UCSI_CMD_ACK_CC_CI && cmd_id != UCSI_CMD_PPM_RESET) {
+        if (m->awaiting_ack && cmd_id != UCSI_CMD_ACK_CC_CI &&
+            cmd_id != UCSI_CMD_PPM_RESET && cmd_id != UCSI_CMD_CANCEL) {
             m->strict_ack_violation = 1;
             m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
         } else if (cmd_id == UCSI_CMD_SET_NTFY_ENABLE && ctrl == UCSI_CMD_SET_NTFY_ENABLE &&
@@ -463,6 +477,10 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             m->awaiting_ack = 0;
             m->pending_conn_change = 0;
             m->cci = UCSI_CCI_RESET_COMPLETE;
+        } else if (cmd_id == UCSI_CMD_CANCEL) {
+            m->cancel_count++;
+            m->awaiting_ack = 1;
+            m->cci = UCSI_CCI_CANCEL_COMPLETE;
         } else if (cmd_id == UCSI_CMD_ACK_CC_CI) {
             int ack_ci = (ctrl & UCSI_ACK_CONNECTOR_CHANGE) ? 1 : 0;
             int ack_cc = (ctrl & UCSI_ACK_COMMAND_COMPLETE) ? 1 : 0;
@@ -517,7 +535,12 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             /* Partner switches from DFP (1) to UFP (2) */
             m->conn_status = (m->conn_status & ~(7U << 29)) | ((uint32_t)UCSI_PARTNER_UFP << 29);
             m->awaiting_ack = 1;
-            m->cci = UCSI_CCI_COMMAND_COMPLETE;
+            if (m->set_uor_busy_once > 0) {
+                m->set_uor_busy_once--;
+                m->cci = UCSI_CCI_BUSY;
+            } else {
+                m->cci = UCSI_CCI_COMMAND_COMPLETE;
+            }
         } else {
             m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
         }
@@ -1220,7 +1243,8 @@ static void test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch(void) {
     assert(cli.fg_failed[0] == 1U);
 
     /* Attach charger with persistent CONNECT_CHANGE until ACK_CI:
-     *  - attach_gen bumps by EXACTLY 1 (not 2!)
+     *  - attach_gen bumps at least by 1 (UCSI connect and UsbOnline 0->1 edge may
+     *    both bump under the #14 unconditional-replug rule; duplicates tolerated)
      *  - late FG1 retry fires and recovers FG1 (fg1_corrupt_left == 0 now)! */
     uint32_t gen_before = cli.attach_gen;
     m.usb_online = 1U;
@@ -1230,7 +1254,7 @@ static void test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch(void) {
 
     pump_reactor(&cli, &m, &snap, 5000ULL, NULL);
     assert(m.strict_ack_violation == 0);
-    assert(cli.attach_gen == gen_before + 1U);
+    assert(cli.attach_gen >= gen_before + 1U);
     assert(m.fg_auth_zero_writes == 0);
     assert(m.fg_auth[0] == 1U);
     assert(m.fg_auth[1] == 1U);
@@ -1296,6 +1320,165 @@ static void test_power_poll_caps_and_adaptive_pump_timer(void) {
     assert(cli.ucsi_ind_pending == 1);
 }
 
+/* ============================================================================
+ * Test 11: Issue #14 — physical-online gate, unconditional replug attach_gen,
+ *          PDO2=0 deferral, UCSI SET_UOR BUSY recovery & READ retry
+ * ========================================================================== */
+static void init_issue14_env(MockEnv *m, BM_CLIENT *cli, BM_IO_OPS *ops, WINSHENG_BATTMGR_SNAPSHOT *snap) {
+    memset(m, 0, sizeof(*m));
+    memset(snap, 0, sizeof(*snap));
+    m->version = 0x0200U;
+    m->buf_len = UCSI_BUF_V2_SIZE;
+    m->usb_online = 1U;
+    m->usb_type = WINSHENG_USB_TYPE_SDP;
+    m->usb_adap_type = WINSHENG_USB_TYPE_PD;
+    m->real_type = WINSHENG_USB_TYPE_PD;
+    m->fg_auth[0] = 1U;
+    m->fg_auth[1] = 1U;
+    m->pdo2 = 0x00019096U;
+    m->svid = XM_MIPPS_SVID;
+    m->adapter_id = 0x01020304U;
+    m->conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+    init_ops(ops, m);
+    bm_client_init(cli, ops);
+    bm_reactor_set_fixed_seed(cli, 2);
+}
+
+static void test_issue14_auth_gate_and_ucsi_recovery(void) {
+    BM_IO_OPS ops;
+    BM_CLIENT cli;
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+
+    /* A. usb_online=0 while UCSI still reports connected=1:
+     *    must never start MiPPS auth / send PDO2, auth_done_for_gen stays 0. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        m.usb_online = 0U;
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 8000ULL, NULL);
+        assert(cli.ucsi_connected == 1U);
+        /* Note: telemetry refresh may read PDO2 as a DIAG property; auth itself
+         * must never start (auth_active_gen stays 0) and must not talk VDM. */
+        assert(cli.auth_active_gen == 0U);
+        assert(m.set_uor_count == 0);
+        assert(m.vdm_write_count == 0);
+        assert(cli.auth_done_for_gen == 0U);
+        assert(cli.auth_state == AUTH_ST_IDLE);
+        assert(cli.auth_defer_count == 0U);
+    }
+
+    /* B. Unplug (UsbOnline 1->0 only, UCSI stuck connected=1) then replug
+     *    (0->1): attach_gen must advance and MiPPS must re-run to success. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 6000ULL, NULL);
+        assert(m.pd_verified == 1U);
+        assert(cli.auth_done_for_gen == cli.attach_gen);
+        assert(cli.work_snap.UsbOnline == 1U);
+        assert(cli.ucsi_connected == 1U);
+        uint32_t gen_before = cli.attach_gen;
+        uint32_t pdo_before = m.pdo2_read_count;
+
+        m.usb_online = 0U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 3000ULL, NULL);
+        assert(cli.ucsi_connected == 1U);          /* UCSI never noticed */
+        assert(cli.work_snap.UsbOnline == 0U);     /* debounce confirmed */
+        assert(cli.attach_gen > gen_before);
+        assert(cli.auth_done_for_gen == 0U);
+        assert(cli.auth_state == AUTH_ST_IDLE);
+        assert(m.pdo2_read_count == pdo_before);   /* no auth while offline */
+
+        /* Replug: require a fresh full auth pass */
+        m.pd_verified = 0U;
+        m.fastchg_mode = 0U;
+        m.uvdm_state = 0U;
+        m.power_max = 0U;
+        gen_before = cli.attach_gen;
+        m.usb_online = 1U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 9000ULL, NULL);
+        assert(m.pdo2_read_count > pdo_before);
+        assert(cli.attach_gen > gen_before);
+        assert(cli.work_snap.UsbOnline == 1U);
+        assert(m.pd_verified == 1U);
+        assert(cli.auth_done_for_gen == cli.attach_gen);
+        assert(snap.PdVerified == 1U);
+    }
+
+    /* C. PDO2=0 x5 must not mark the attach generation done; after backoff a
+     *    working PDO2 completes authentication on the same generation. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        m.pdo2 = 0U;
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 4000ULL, NULL);
+        assert(m.pdo2_read_count >= 5U);
+        assert(cli.auth_defer_count == 1U);
+        assert(cli.auth_state == AUTH_ST_IDLE);
+        assert(cli.auth_done_for_gen == 0U);
+        assert(m.pd_verified == 0U);
+        uint64_t defer_until = cli.auth_next_ms;
+        assert(defer_until > m.now_ms);
+
+        m.pdo2 = 0x00019096U;
+        pump_reactor(&cli, &m, &snap, 8000ULL, NULL);
+        assert(m.pd_verified == 1U);
+        assert(cli.auth_done_for_gen == cli.attach_gen);
+        assert(cli.auth_defer_count == 0U);
+        assert(snap.PdVerified == 1U);
+    }
+
+    /* D. SET_UOR returns CCI BUSY -> CANCEL + UCSI reinit, then SVID/VDM still
+     *    complete on the same plug event. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        m.set_uor_busy_once = 1;
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 8000ULL, NULL);
+        assert(m.set_uor_count == 1);
+        assert(m.cancel_count == 1);
+        assert(cli.ucsi_reinit_count >= 1U);
+        assert(cli.ucsi_ready == 1);
+        assert(m.reset_count >= 2);
+        assert(m.pd_verified == 1U);
+        assert(cli.auth_done_for_gen == cli.attach_gen);
+        assert(snap.PdVerified == 1U);
+        assert(snap.PowerMaxW == 120U);
+    }
+
+    /* E. Initial READ send failures -> 1s backoff retry, never permanent FAILED. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        m.read_fail_left = 2;
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 8000ULL, NULL);
+        assert(cli.ucsi_ready == 1);
+        assert(cli.ucsi_init_retries == 0U);
+        assert(cli.ucsi_reinit_count == 0U);
+        assert(m.ucsi_first_read_ms >= 3000ULL); /* 1s then 2s backoff */
+        assert(m.reset_count == 1);
+    }
+
+    /* F. Initial READ response dropped (inflight timeout) -> UCSI reinit, then init succeeds. */
+    {
+        MockEnv m;
+        init_issue14_env(&m, &cli, &ops, &snap);
+        m.read_drop_left = 1;
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 8000ULL, NULL);
+        assert(cli.ucsi_reinit_count >= 1U);
+        assert(cli.ucsi_ready == 1);
+        assert(m.reset_count == 1); /* first read was dropped; reinit does the real init */
+    }
+}
+
 int main(void) {
     test_ucsi_strict_654_and_no_pan_en();
     test_mipps_120w_full_ordering_and_concurrent_ucsi();
@@ -1307,6 +1490,7 @@ int main(void) {
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
     test_power_poll_caps_and_adaptive_pump_timer();
-    printf("PASS: test_battmgr_ucsi_host (All 10 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 + FG1/UCSI Delay + Power Poll/Pump Policy)\n");
+    test_issue14_auth_gate_and_ucsi_recovery();
+    printf("PASS: test_battmgr_ucsi_host (All 11 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 + FG1/UCSI Delay + Power Poll/Pump Policy + Issue14 Gate/Recovery)\n");
     return 0;
 }

@@ -408,6 +408,48 @@ VOID QcomAudLogFmt(const char *fmt, ...) {
     }
 }
 
+typedef struct _QCOM_AUD_FILE_RENAME_INFORMATION {
+    BOOLEAN ReplaceIfExists;
+    HANDLE  RootDirectory;
+    ULONG   FileNameLength;
+    WCHAR   FileName[96];
+} QCOM_AUD_FILE_RENAME_INFORMATION;
+
+/* Best-effort rotation: rename qcom_audio.log -> qcom_audio.prev.log (replace).
+ * Called from QcomAudLogFlush only, at PASSIVE_LEVEL, after the writer handle
+ * has been closed.  Returns TRUE only when the rename succeeded. */
+static BOOLEAN QcomAudLogRotate(VOID) {
+    UNICODE_STRING src, dst;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE h = NULL;
+    NTSTATUS st;
+    QCOM_AUD_FILE_RENAME_INFORMATION info;
+
+    RtlInitUnicodeString(&src, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
+    RtlInitUnicodeString(&dst, L"\\??\\C:\\Users\\Public\\qcom_audio.prev.log");
+    InitializeObjectAttributes(&oa, &src, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(&h, DELETE | SYNCHRONIZE, &oa, &isb, NULL, FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) return FALSE;
+
+    RtlZeroMemory(&info, sizeof(info));
+    info.ReplaceIfExists = TRUE;
+    info.RootDirectory = NULL;
+    info.FileNameLength = dst.Length;
+    if (dst.Length <= (USHORT)(sizeof(info.FileName) - sizeof(WCHAR))) {
+        RtlCopyMemory(info.FileName, dst.Buffer, dst.Length);
+        st = ZwSetInformationFile(h, &isb, &info,
+                                  FIELD_OFFSET(QCOM_AUD_FILE_RENAME_INFORMATION, FileName) + dst.Length,
+                                  FileRenameInformation);
+    } else {
+        st = (NTSTATUS)0xC000000DU; /* STATUS_INVALID_PARAMETER */
+    }
+    ZwClose(h);
+    return NT_SUCCESS(st) ? TRUE : FALSE;
+}
+
 VOID QcomAudLogFlush(VOID) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_logLockInit) return;
     char *copy = (char *)ExAllocatePool2(POOL_FLAG_NON_PAGED, LOG_CAP, QCOM_AUDIO_TAG);
@@ -433,17 +475,33 @@ VOID QcomAudLogFlush(VOID) {
         RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
         InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         if (NT_SUCCESS(ZwCreateFile(&fh, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &isb, NULL,
-                                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH, NULL, 0))) {
             FILE_STANDARD_INFORMATION fsi;
             RtlZeroMemory(&fsi, sizeof(fsi));
             if (NT_SUCCESS(ZwQueryInformationFile(fh, &isb, &fsi, sizeof(fsi), FileStandardInformation)) &&
                 (ULONGLONG)fsi.EndOfFile.QuadPart >= QCOMAUD_LOG_MAX_BYTES) {
-                written = TRUE; /* Cap reached: silently drop to prevent unbounded disk growth */
+                /* Rotate to a single qcom_audio.prev.log backup and start a
+                 * fresh file; if rename fails, keep the old bounded-drop. */
+                ZwClose(fh);
+                fh = NULL;
+                if (QcomAudLogRotate()) {
+                    RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
+                    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+                    if (NT_SUCCESS(ZwCreateFile(&fh, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &isb, NULL,
+                                                FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH, NULL, 0))) {
+                        if (NT_SUCCESS(ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL))) {
+                            written = TRUE;
+                        }
+                    }
+                } else {
+                    written = TRUE; /* rename failed (busy/denied): drop chunk, never block */
+                }
             } else if (NT_SUCCESS(ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL))) {
                 written = TRUE;
             }
-            ZwClose(fh);
+            if (fh) ZwClose(fh);
         }
         if (!written) {
             /* Early boot before C: volume is ready: re-prepend lost bytes if room */
